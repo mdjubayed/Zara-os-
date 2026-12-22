@@ -1,0 +1,6 @@
+{
+  "name": "Zara OS",
+  "description": "Personal AI Operating System with bilingual Bengali and English voice/vision intelligence, 3D neural memory network, multi-agent office, site builder, and business hub.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

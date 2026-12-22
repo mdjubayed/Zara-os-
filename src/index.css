@@ -1,0 +1,142 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --bg-canvas: #F1F5F9;
+    --bg-surface: #FFFFFF;
+    --bg-elevated: #E2E8F0;
+    --border-hairline: rgba(15, 23, 42, 0.1);
+    --text-primary: #0F172A;
+    --text-muted: #475569;
+    --accent-primary: #0EA5E9;
+    --zara-accent: #0EA5E9;
+    --zara-accent-glow: rgba(14, 165, 233, 0.38);
+  }
+
+  .dark {
+    --bg-canvas: #050811;
+    --bg-surface: #0A101F;
+    --bg-elevated: #10182B;
+    --border-hairline: rgba(56, 189, 248, 0.14);
+    --text-primary: #F8FAFC;
+    --text-muted: #94A3B8;
+    --accent-primary: #0EA5E9;
+    --zara-accent: #0EA5E9;
+    --zara-accent-glow: rgba(56, 189, 248, 0.4);
+  }
+
+  body {
+    font-family: "DM Sans", "Noto Sans Bengali", system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: "Plus Jakarta Sans", "Noto Sans Bengali", system-ui, sans-serif;
+    text-wrap: balance;
+  }
+
+  .font-mono, .tabular-nums {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes zara-float {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-6px); }
+}
+
+@keyframes zara-scanline {
+  0% { transform: translateY(-100%); opacity: 0.15; }
+  50% { opacity: 0.65; }
+  100% { transform: translateY(100%); opacity: 0.15; }
+}
+
+@keyframes zara-pulse-ring {
+  0% { transform: scale(0.9); opacity: 0.85; }
+  70% { transform: scale(1.25); opacity: 0; }
+  100% { transform: scale(1.25); opacity: 0; }
+}
+
+.animate-zara-float {
+  animation: zara-float 4s ease-in-out infinite;
+}
+
+.animate-zara-pulse-ring {
+  animation: zara-pulse-ring 2.2s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+}
+
+@keyframes zara-boot-ring {
+  0% { transform: scale(0.35); opacity: 0; }
+  45% { opacity: 0.9; }
+  100% { transform: scale(1.22); opacity: 0; }
+}
+
+@keyframes zara-boot-sweep {
+  0% { transform: scaleX(0); opacity: 0; }
+  35% { transform: scaleX(1); opacity: 0.95; }
+  100% { transform: scaleX(1); opacity: 0; }
+}
+
+@keyframes zara-shutdown-collapse {
+  0% { transform: scaleY(1) scaleX(1); opacity: 1; }
+  58% { transform: scaleY(1) scaleX(1); opacity: 0.95; }
+  82% { transform: scaleY(0.012) scaleX(1); opacity: 0.9; }
+  100% { transform: scaleY(0.008) scaleX(0); opacity: 0; }
+}
+
+@keyframes zara-shrink-fade {
+  0% { transform: scale(1); opacity: 1; }
+  100% { transform: scale(0.6); opacity: 0.15; }
+}
+
+@keyframes zara-fade-in {
+  0% { opacity: 0; transform: translateY(10px) scale(0.98); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.animate-zara-boot-ring {
+  animation: zara-boot-ring 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-zara-boot-sweep {
+  animation: zara-boot-sweep 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-zara-shutdown-collapse {
+  animation: zara-shutdown-collapse 1.5s cubic-bezier(0.65, 0, 0.35, 1) forwards;
+}
+
+.animate-zara-shrink-fade {
+  animation: zara-shrink-fade 1.2s cubic-bezier(0.65, 0, 0.35, 1) forwards;
+}
+
+.animate-zara-fade-in {
+  animation: zara-fade-in 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.25);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

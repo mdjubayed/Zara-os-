@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Zara OS Browser Bridge",
+  "version": "1.1.0",
+  "description": "Over-Display floating assistant bubble + Chrome/Edge tab automation connected to Zara, Jarvis, Friday, Venom & Ultron.",
+  "permissions": ["tabs", "activeTab", "scripting", "storage"],
+  "host_permissions": ["http://127.0.0.1:3847/*", "<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content_overlay.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Zara OS Browser Bridge"
+  }
+}

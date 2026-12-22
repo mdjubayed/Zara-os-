@@ -1,0 +1,558 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId && isValidId(userId);
+    }
+
+    function userExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isValidSettingsMap(s) {
+      return s is map
+        && s.keys().hasOnly([
+          'graphicsTier',
+          'echoGuard',
+          'wakeWord',
+          'voiceName',
+          'teamMode',
+          'incognitoMode',
+          'autoSaveMemory',
+          'performanceMode',
+          'themeMode',
+          'customPersonaPrompt',
+          'elevenLabsApiKey',
+          'ollamaEndpoint',
+          'ollamaModel',
+          'ollamaApiKey',
+          'omniRouteApiKey',
+          'omniRouteEndpoint',
+          'omniRouteModel',
+          'freeLlmApiKey',
+          'freeLlmEndpoint',
+          'freeLlmModel',
+          'activeAiProvider',
+          'autoFailover'
+        ])
+        && (!('graphicsTier' in s) || s.graphicsTier in ['low', 'medium', 'high', 'ultra'])
+        && (!('echoGuard' in s) || s.echoGuard is bool)
+        && (!('wakeWord' in s) || (s.wakeWord is string && s.wakeWord.size() <= 40))
+        && (!('voiceName' in s) || (s.voiceName is string && s.voiceName.size() <= 60))
+        && (!('teamMode' in s) || s.teamMode is bool)
+        && (!('incognitoMode' in s) || s.incognitoMode is bool)
+        && (!('autoSaveMemory' in s) || s.autoSaveMemory is bool)
+        && (!('performanceMode' in s) || s.performanceMode in ['full', 'lite'])
+        && (!('themeMode' in s) || s.themeMode in ['dark', 'light'])
+        && (!('customPersonaPrompt' in s) || (s.customPersonaPrompt is string && s.customPersonaPrompt.size() <= 2000))
+        && (!('elevenLabsApiKey' in s) || (s.elevenLabsApiKey is string && s.elevenLabsApiKey.size() <= 200))
+        && (!('ollamaEndpoint' in s) || (s.ollamaEndpoint is string && s.ollamaEndpoint.size() <= 200))
+        && (!('ollamaModel' in s) || (s.ollamaModel is string && s.ollamaModel.size() <= 80))
+        && (!('ollamaApiKey' in s) || (s.ollamaApiKey is string && s.ollamaApiKey.size() <= 200))
+        && (!('omniRouteApiKey' in s) || (s.omniRouteApiKey is string && s.omniRouteApiKey.size() <= 200))
+        && (!('omniRouteEndpoint' in s) || (s.omniRouteEndpoint is string && s.omniRouteEndpoint.size() <= 200))
+        && (!('omniRouteModel' in s) || (s.omniRouteModel is string && s.omniRouteModel.size() <= 100))
+        && (!('freeLlmApiKey' in s) || (s.freeLlmApiKey is string && s.freeLlmApiKey.size() <= 200))
+        && (!('freeLlmEndpoint' in s) || (s.freeLlmEndpoint is string && s.freeLlmEndpoint.size() <= 200))
+        && (!('freeLlmModel' in s) || (s.freeLlmModel is string && s.freeLlmModel.size() <= 100))
+        && (!('activeAiProvider' in s) || s.activeAiProvider in ['gemini', 'ollama', 'omniroute', 'freellm'])
+        && (!('autoFailover' in s) || s.autoFailover is bool);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'language',
+          'activePersona',
+          'onboardingComplete',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'language',
+          'activePersona',
+          'onboardingComplete',
+          'settings',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.language in ['bn', 'en']
+        && data.activePersona in ['maya', 'friday', 'venom', 'jarvis', 'ultron', 'custom']
+        && data.onboardingComplete is bool
+        && (!('settings' in data) || isValidSettingsMap(data.settings))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'mode',
+          'language',
+          'messageCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'mode',
+          'language',
+          'lastMessagePreview',
+          'messageCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.mode in ['solo', 'team']
+        && data.language in ['bn', 'en']
+        && (!('lastMessagePreview' in data) || (data.lastMessagePreview is string && data.lastMessagePreview.size() <= 240))
+        && data.messageCount is int
+        && data.messageCount >= 0
+        && data.messageCount <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, userId) {
+      return data.keys().hasAll(['ownerId', 'role', 'text', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'role', 'agentName', 'text', 'toolSummary', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.role in ['user', 'assistant', 'agent']
+        && (!('agentName' in data) || (data.agentName is string && data.agentName.size() <= 40))
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 16000
+        && (!('toolSummary' in data) || (data.toolSummary is string && data.toolSummary.size() <= 1000))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMemoryNode(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'content',
+          'category',
+          'topic',
+          'salience',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'content',
+          'category',
+          'topic',
+          'salience',
+          'sourceConversationId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 2000
+        && data.category in ['identity', 'relationship', 'preference', 'schedule', 'project', 'device', 'other']
+        && data.topic is string
+        && data.topic.size() >= 1
+        && data.topic.size() <= 80
+        && data.salience is number
+        && data.salience >= 0
+        && data.salience <= 1
+        && (!('sourceConversationId' in data) || (data.sourceConversationId is string && data.sourceConversationId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentTask(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'prompt',
+          'assignedAgent',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'prompt',
+          'assignedAgent',
+          'status',
+          'resultSummary',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && data.prompt is string
+        && data.prompt.size() >= 1
+        && data.prompt.size() <= 4000
+        && data.assignedAgent in ['maya', 'research', 'coder', 'browser', 'market', 'memory', 'business', 'communication']
+        && data.status in ['queued', 'in_progress', 'awaiting_confirmation', 'completed', 'failed']
+        && (!('resultSummary' in data) || (data.resultSummary is string && data.resultSummary.size() <= 8000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGeneratedFile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'fileType', 'contentText', 'sizeBytes', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'fileType', 'contentText', 'sizeBytes', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 140
+        && data.fileType in ['xlsx', 'csv', 'md', 'html', 'json']
+        && data.contentText is string
+        && data.contentText.size() >= 1
+        && data.contentText.size() <= 100000
+        && data.sizeBytes is int
+        && data.sizeBytes >= 0
+        && data.sizeBytes <= 1000000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGeneratedSite(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'prompt', 'htmlCode', 'language', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'prompt', 'htmlCode', 'language', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.prompt is string
+        && data.prompt.size() >= 1
+        && data.prompt.size() <= 2000
+        && data.htmlCode is string
+        && data.htmlCode.size() >= 1
+        && data.htmlCode.size() <= 120000
+        && data.language in ['bn', 'en']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBusinessRecord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'recordType',
+          'name',
+          'status',
+          'amountTotal',
+          'amountPaid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'recordType',
+          'name',
+          'phone',
+          'status',
+          'amountTotal',
+          'amountPaid',
+          'notes',
+          'category',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.recordType in ['lead', 'order', 'due', 'catalog', 'campaign', 'call_log']
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && data.status is string
+        && data.status.size() >= 1
+        && data.status.size() <= 40
+        && data.amountTotal is number
+        && data.amountTotal >= 0
+        && data.amountPaid is number
+        && data.amountPaid >= 0
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
+        && (!('category' in data) || (data.category is string && data.category.size() <= 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPluginSkill(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'description', 'category', 'enabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'name',
+          'description',
+          'triggerPrompt',
+          'category',
+          'enabled',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.description is string
+        && data.description.size() >= 1
+        && data.description.size() <= 400
+        && (!('triggerPrompt' in data) || (data.triggerPrompt is string && data.triggerPrompt.size() <= 1500))
+        && data.category in ['system', 'custom', 'integration']
+        && data.enabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'photoURL',
+          'language',
+          'activePersona',
+          'onboardingComplete',
+          'settings',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId);
+
+      match /conversations/{conversationId} {
+        allow get: if isOwner(userId) && isValidId(conversationId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(conversationId)
+          && userExists(userId)
+          && isValidConversation(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(conversationId)
+          && isValidConversation(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'mode',
+            'language',
+            'lastMessagePreview',
+            'messageCount',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(conversationId);
+
+        match /messages/{messageId} {
+          allow get: if isOwner(userId) && isValidId(conversationId) && isValidId(messageId);
+          allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+          allow create: if isOwner(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && exists(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId))
+            && isValidChatMessage(incoming(), userId)
+            && incoming().createdAt == request.time;
+          allow update: if false;
+          allow delete: if isOwner(userId) && isValidId(conversationId) && isValidId(messageId);
+        }
+      }
+
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(memoryId)
+          && userExists(userId)
+          && isValidMemoryNode(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(memoryId)
+          && isValidMemoryNode(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'content',
+            'category',
+            'topic',
+            'salience',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(memoryId);
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(taskId)
+          && userExists(userId)
+          && isValidAgentTask(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(taskId)
+          && isValidAgentTask(incoming(), userId)
+          && !(existing().status in ['completed', 'failed'])
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resultSummary', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['title', 'assignedAgent', 'status', 'resultSummary', 'updatedAt']))
+          );
+        allow delete: if isOwner(userId) && isValidId(taskId);
+      }
+
+      match /files/{fileId} {
+        allow get: if isOwner(userId) && isValidId(fileId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(fileId)
+          && userExists(userId)
+          && isValidGeneratedFile(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(fileId);
+      }
+
+      match /sites/{siteId} {
+        allow get: if isOwner(userId) && isValidId(siteId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(siteId)
+          && userExists(userId)
+          && isValidGeneratedSite(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(siteId)
+          && isValidGeneratedSite(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'prompt',
+            'htmlCode',
+            'language',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(siteId);
+      }
+
+      match /businessRecords/{recordId} {
+        allow get: if isOwner(userId) && isValidId(recordId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(recordId)
+          && userExists(userId)
+          && isValidBusinessRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(recordId)
+          && isValidBusinessRecord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().recordType == existing().recordType
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'phone',
+            'status',
+            'amountTotal',
+            'amountPaid',
+            'notes',
+            'category',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(recordId);
+      }
+
+      match /plugins/{pluginId} {
+        allow get: if isOwner(userId) && isValidId(pluginId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(pluginId)
+          && userExists(userId)
+          && isValidPluginSkill(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(pluginId)
+          && isValidPluginSkill(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'description',
+            'triggerPrompt',
+            'category',
+            'enabled',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(pluginId);
+      }
+    }
+  }
+}

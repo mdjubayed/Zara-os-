@@ -1,0 +1,248 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "User Settings",
+      "description": "User OS calibration preferences, voice options, and fallback AI provider configuration.",
+      "type": "object",
+      "properties": {
+        "graphicsTier": { "type": "string", "enum": ["low", "medium", "high", "ultra"] },
+        "echoGuard": { "type": "boolean" },
+        "wakeWord": { "type": "string", "maxLength": 40 },
+        "voiceName": { "type": "string", "maxLength": 60 },
+        "voiceMood": { "type": "string", "enum": ["assistant", "girlfriend", "friend"] },
+        "teamMode": { "type": "boolean" },
+        "incognitoMode": { "type": "boolean" },
+        "autoSaveMemory": { "type": "boolean" },
+        "performanceMode": { "type": "string", "enum": ["full", "lite"] },
+        "themeMode": { "type": "string", "enum": ["dark", "light"] },
+        "customPersonaPrompt": { "type": "string", "maxLength": 2000 },
+        "elevenLabsApiKey": { "type": "string", "maxLength": 200 },
+        "ollamaEndpoint": { "type": "string", "maxLength": 200 },
+        "ollamaModel": { "type": "string", "maxLength": 80 },
+        "ollamaApiKey": { "type": "string", "maxLength": 200 },
+        "omniRouteApiKey": { "type": "string", "maxLength": 200 },
+        "omniRouteEndpoint": { "type": "string", "maxLength": 200 },
+        "omniRouteModel": { "type": "string", "maxLength": 100 },
+        "freeLlmApiKey": { "type": "string", "maxLength": 200 },
+        "freeLlmEndpoint": { "type": "string", "maxLength": 200 },
+        "freeLlmModel": { "type": "string", "maxLength": 100 },
+        "activeAiProvider": { "type": "string", "enum": ["gemini", "ollama", "omniroute", "freellm"] },
+        "autoFailover": { "type": "boolean" },
+        "imageApiProvider": { "type": "string", "maxLength": 40 },
+        "imageApiEndpoint": { "type": "string", "maxLength": 200 },
+        "imageApiKey": { "type": "string", "maxLength": 200 },
+        "imageApiModel": { "type": "string", "maxLength": 100 },
+        "videoApiProvider": { "type": "string", "maxLength": 40 },
+        "videoApiEndpoint": { "type": "string", "maxLength": 200 },
+        "videoApiKey": { "type": "string", "maxLength": 200 },
+        "videoApiModel": { "type": "string", "maxLength": 100 }
+      }
+    },
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private authenticated user profile, persona selection, and OS calibration settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "language": { "type": "string", "enum": ["bn", "en"] },
+        "activePersona": { "type": "string", "enum": ["maya", "friday", "venom", "jarvis", "ultron", "custom"] },
+        "onboardingComplete": { "type": "boolean" },
+        "settings": { "type": "object", "$ref": "#/entities/UserSettings" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "language", "activePersona", "onboardingComplete", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A user AI assistant conversation thread supporting solo or multi-agent team mode.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "mode": { "type": "string", "enum": ["solo", "team"] },
+        "language": { "type": "string", "enum": ["bn", "en"] },
+        "lastMessagePreview": { "type": "string", "maxLength": 240 },
+        "messageCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "mode", "language", "messageCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "Chat Message",
+      "description": "Individual message turn inside a conversation thread.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant", "agent"] },
+        "agentName": { "type": "string", "maxLength": 40 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 16000 },
+        "toolSummary": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "role", "text", "createdAt"]
+    },
+    "MemoryNode": {
+      "title": "Memory Node",
+      "description": "User-approved categorized memory entry visualized in the 3D neural memory graph.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "category": { "type": "string", "enum": ["identity", "relationship", "preference", "schedule", "project", "device", "other"] },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "salience": { "type": "number" },
+        "sourceConversationId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "content", "category", "topic", "salience", "createdAt", "updatedAt"]
+    },
+    "AgentTask": {
+      "title": "Agent Task",
+      "description": "Tracked background or multi-step AI agent task.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "prompt": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "assignedAgent": { "type": "string", "enum": ["maya", "research", "coder", "browser", "market", "memory", "business", "communication"] },
+        "status": { "type": "string", "enum": ["queued", "in_progress", "awaiting_confirmation", "completed", "failed"] },
+        "resultSummary": { "type": "string", "maxLength": 8000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "prompt", "assignedAgent", "status", "createdAt", "updatedAt"]
+    },
+    "GeneratedFile": {
+      "title": "Generated File",
+      "description": "AI-generated spreadsheet, CSV, markdown report, or structured artifact metadata and payload.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "fileType": { "type": "string", "enum": ["xlsx", "csv", "md", "html", "json"] },
+        "contentText": { "type": "string", "minLength": 1, "maxLength": 100000 },
+        "sizeBytes": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "fileType", "contentText", "sizeBytes", "createdAt"]
+    },
+    "GeneratedSite": {
+      "title": "Generated Site",
+      "description": "Website generated via Voice-to-Site builder.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "prompt": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "htmlCode": { "type": "string", "minLength": 1, "maxLength": 120000 },
+        "language": { "type": "string", "enum": ["bn", "en"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "prompt", "htmlCode", "language", "createdAt", "updatedAt"]
+    },
+    "BusinessRecord": {
+      "title": "Business Record",
+      "description": "Business hub entry for leads, orders, customer credit ledger (Udhar), catalog items, campaigns, and call logs.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recordType": { "type": "string", "enum": ["lead", "order", "due", "catalog", "campaign", "call_log"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "maxLength": 40 },
+        "amountTotal": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "category": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "recordType", "name", "status", "amountTotal", "amountPaid", "createdAt", "updatedAt"]
+    },
+    "PluginSkill": {
+      "title": "Plugin Skill",
+      "description": "Toggleable system capability or custom user-defined assistant skill.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "triggerPrompt": { "type": "string", "maxLength": 1500 },
+        "category": { "type": "string", "enum": ["system", "custom", "integration"] },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "description", "category", "enabled", "createdAt", "updatedAt"]
+    },
+    "KnownPerson": {
+      "title": "Known Person",
+      "description": "Enrolled commander or recognized person face/voice biometric profile and memory notes.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["commander", "family", "friend", "colleague", "guest"] },
+        "relationship": { "type": "string", "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "canCommand": { "type": "boolean" },
+        "faceDescriptor": { "type": "array" },
+        "voiceSignature": { "type": "array" },
+        "thumbnailDataUrl": { "type": "string", "maxLength": 40000 },
+        "lastSeenAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "role", "notes", "canCommand", "faceDescriptor", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and OS preferences."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User conversation threads."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a user conversation."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryNode" },
+      "description": "Categorized personal memories for the 3D neural memory graph."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/AgentTask" },
+      "description": "Background and active agent tasks."
+    },
+    "/users/{userId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/GeneratedFile" },
+      "description": "Generated spreadsheets, reports, and files."
+    },
+    "/users/{userId}/sites/{siteId}": {
+      "schema": { "$ref": "#/entities/GeneratedSite" },
+      "description": "Voice-to-Site HTML builds."
+    },
+    "/users/{userId}/businessRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/BusinessRecord" },
+      "description": "Leads, orders, Udhar due ledger, catalog, and campaigns."
+    },
+    "/users/{userId}/plugins/{pluginId}": {
+      "schema": { "$ref": "#/entities/PluginSkill" },
+      "description": "User plugins and custom agent skills."
+    },
+    "/users/{userId}/knownPeople/{personId}": {
+      "schema": { "$ref": "#/entities/KnownPerson" },
+      "description": "Commander and remembered people face/voice biometric records and notes."
+    }
+  }
+}

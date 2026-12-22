@@ -1,0 +1,60 @@
+import type { LanguageCode } from '../types/maya';
+
+const STRINGS: Record<string, { en: string; bn: string }> = {
+  appName: { en: 'Zara OS', bn: 'জারা ওএস' },
+  dashboard: { en: 'Dashboard', bn: 'ড্যাশবোর্ড' },
+  office: { en: 'Agent Office', bn: 'এজেন্ট অফিস' },
+  agents: { en: 'Agents', bn: 'এজেন্টসমূহ' },
+  tasks: { en: 'Tasks', bn: 'টাস্ক ম্যানেজার' },
+  files: { en: 'Files', bn: 'ফাইল ম্যানেজার' },
+  sites: { en: 'Sites Studio', bn: 'সাইট স্টুডিও' },
+  image_studio: { en: 'Image Gen & Edit', bn: 'ইমেজ তৈরি ও এডিট' },
+  video_studio: { en: 'Video Gen & Edit', bn: 'ভিডিও তৈরি ও এডিট' },
+  studio: { en: 'Creator & Studio', bn: 'ক্রিয়েটর ও স্টুডিও' },
+  automation: { en: 'Automation', bn: 'অটোমেশন' },
+  communication: { en: 'Communication', bn: 'যোগাযোগ' },
+  connectivity: { en: 'Connectivity', bn: 'কানেক্টিভিটি' },
+  business: { en: 'Business Hub', bn: 'বিজনেস হাব' },
+  plugins: { en: 'Plugins', bn: 'প্লাগইন ও স্কিল' },
+  memory: { en: 'Memory', bn: 'মেমোরি ভল্ট' },
+  settings: { en: 'Settings', bn: 'সেটিংস' },
+  allScreens: { en: 'All Screens', bn: 'সব স্ক্রিন' },
+  teamChat: { en: 'Team Chat', bn: 'টিম চ্যাট' },
+  activity: { en: 'Activity', bn: 'অ্যাক্টিভিটি' },
+  active: { en: 'Active', bn: 'চলমান' },
+  teamMode: { en: 'Team Mode', bn: 'টিম মোড' },
+  incognito: { en: 'Incognito', bn: 'ইনকগনিটো' },
+  officeView: { en: 'Office View', bn: 'অফিস ভিউ' },
+  hudView: { en: 'Jarvis HUD', bn: 'জারভিস HUD' },
+  listView: { en: 'List View', bn: 'লিস্ট ভিউ' },
+  memory3dView: { en: 'Memory', bn: 'মেমোরি নেট' },
+  askPlaceholder: {
+    en: 'Ask Zara in English or বাংলা...',
+    bn: 'বাংলা বা ইংরেজিতে জারাকে বলুন...',
+  },
+  send: { en: 'Send', bn: 'পাঠান' },
+  liveVoice: { en: 'Live Voice', bn: 'লাইভ ভয়েস' },
+  stopLive: { en: 'End Live', bn: 'বন্ধ করুন' },
+  voiceNote: { en: 'Voice Note', bn: 'ভয়েস নোট' },
+  camera: { en: 'Camera', bn: 'ক্যামেরা' },
+  screenShare: { en: 'Screen', bn: 'স্ক্রিন' },
+  uploadImage: { en: 'Image', bn: 'ছবি' },
+  signInGoogle: { en: 'Sign in with Google', bn: 'গুগল দিয়ে সাইন ইন' },
+  signOut: { en: 'Sign Out', bn: 'সাইন আউট' },
+  cloudSynced: { en: 'Cloud Synced', bn: 'ক্লাউড সিঙ্কড' },
+  localGuest: { en: 'Local Session', bn: 'লোকাল সেশন' },
+  newTask: { en: 'New Task', bn: 'নতুন টাস্ক' },
+  addMemory: { en: 'Add Memory', bn: 'মেমোরি যোগ করুন' },
+  confirmAction: { en: 'Confirm Sensitive Action', bn: 'গুরুত্বপূর্ণ কাজের অনুমতি' },
+  approve: { en: 'Approve & Execute', bn: 'অনুমোদন করুন' },
+  cancel: { en: 'Cancel', bn: 'বাতিল করুন' },
+  generateSite: { en: 'Build Website', bn: 'ওয়েবসাইট তৈরি করুন' },
+  downloadXlsx: { en: 'Download Excel', bn: 'এক্সেল ডাউনলোড' },
+  exportJson: { en: 'Export JSON', bn: 'JSON এক্সপোর্ট' },
+};
+
+export function t(_lang: LanguageCode, key: string): string {
+  const entry = STRINGS[key];
+  if (!entry) return key;
+  return entry.en;
+}
