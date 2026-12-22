@@ -50,46 +50,27 @@ NODE_ENV=production npx tsx server.ts
 
 ---
 
-## 4. Build Desktop Software (`.exe` / `.dmg` / `.AppImage`) with Electron
-A secure Electron launcher is already included at `electron/main.cjs`.
+## 4. Build Windows Software (`.exe`) Automatically via GitHub Actions
+A ready-to-use GitHub Actions workflow is included at `.github/workflows/build-windows.yml` along with `electron-builder.yml` and the standalone Electron wrapper (`electron/main.cjs`).
 
-1. Install Electron and Electron Builder as dev dependencies in VS Code:
-   ```bash
-   npm install -D electron electron-builder
-   ```
-2. Add `"main": "electron/main.cjs"` and a `"dist:win"` script to your local `package.json`:
-   ```json
-   "main": "electron/main.cjs",
-   "scripts": {
-     "electron:dev": "npm run build && electron .",
-     "dist:win": "npm run build && electron-builder --win"
-   }
-   ```
-   And add the `build` config to `package.json`:
-   ```json
-   "build": {
-     "appId": "com.zaraos.desktop",
-     "productName": "Zara OS",
-     "files": [
-       "dist/**/*",
-       "electron/**/*",
-       "server.ts",
-       "server/**/*",
-       "package.json",
-       "node_modules/**/*"
-     ],
-     "win": {
-       "target": "nsis",
-       "icon": "public/pwa-512x512.png"
-     }
-   }
-   ```
-3. Run the desktop app or build the installer:
-   ```bash
-   npm run electron:dev
-   npm run dist:win
-   ```
-   Your Windows `.exe` installer will appear inside the `release/` folder.
+1. Push this project to your GitHub repository (`main` or `master` branch).
+2. Open your repository on GitHub and click the **Actions** tab.
+3. Click **"Build Zara OS Windows Software"** (runs automatically on every push, or click **Run workflow** manually).
+4. Once the green checkmark appears, scroll down to **Artifacts** and download **`Zara-OS-Windows-exe`**.
+5. Inside the zip you will get both:
+   - `Zara-OS-1.0.0-x64-nsis.exe` (Windows Installer)
+   - `Zara-OS-1.0.0-x64-portable.exe` (Portable — runs without installing)
+
+> No Node.js is required on the Windows PC where you run the `.exe` — the backend server is bundled into `dist-server/server.cjs` and runs inside Electron's embedded runtime.
+
+### Local Desktop Build from VS Code (Optional)
+```bash
+npm run build
+npx esbuild server.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist-server/server.cjs --external:vite
+npm install --no-save electron electron-builder
+npx electron-builder --win --x64 --config electron-builder.yml -c.extraMetadata.main=electron/main.cjs -c.extraMetadata.version=1.0.0
+```
+Your installers will appear inside `release/`.
 
 ---
 

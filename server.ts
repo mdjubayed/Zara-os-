@@ -4,7 +4,6 @@ import path from 'path';
 import express from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { Modality, type LiveServerMessage } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 import apiRouter, {
   LIVE_FUNCTION_DECLARATIONS,
   processZaraToolCall,
@@ -25,6 +24,7 @@ async function startServer() {
   const hmrDisabled = process.env.DISABLE_HMR === 'true';
 
   if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

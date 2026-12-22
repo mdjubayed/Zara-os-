@@ -1,5 +1,6 @@
-const { app, BrowserWindow, session, shell } = require('electron');
+const { app, BrowserWindow, session, shell, dialog } = require('electron');
 const { spawn } = require('child_process');
+const fs = require('fs');
 const http = require('http');
 const path = require('path');
 
@@ -15,40 +16,42 @@ function isLocalOrigin(origin) {
   );
 }
 
+function checkHealthOnce() {
+  return new Promise((resolve) => {
+    const req = http.get(`${APP_URL}/api/health`, (res) => {
+      res.resume();
+      resolve(Boolean(res.statusCode && res.statusCode < 500));
+    });
+    req.on('error', () => resolve(false));
+    req.setTimeout(1200, () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
 function waitForServer(timeoutMs = 30000) {
   const start = Date.now();
   return new Promise((resolve, reject) => {
-    const check = () => {
-      const req = http.get(`${APP_URL}/api/health`, (res) => {
-        res.resume();
-        if (res.statusCode && res.statusCode < 500) {
-          resolve();
-        } else {
-          retry();
-        }
-      });
-      req.on('error', retry);
-      req.setTimeout(1500, () => {
-        req.destroy();
-        retry();
-      });
-    };
-
-    const retry = () => {
+    const poll = async () => {
+      const ok = await checkHealthOnce();
+      if (ok) {
+        resolve();
+        return;
+      }
       if (Date.now() - start > timeoutMs) {
         reject(new Error('Zara OS local server did not start in time.'));
         return;
       }
-      setTimeout(check, 400);
+      setTimeout(poll, 400);
     };
-
-    check();
+    void poll();
   });
 }
 
 function startBackendServer() {
-  const appRoot = app.isPackaged ? path.dirname(app.getAppPath()) : path.resolve(__dirname, '..');
-  const tsxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const appRoot = app.isPackaged ? app.getAppPath() : path.resolve(__dirname, '..');
+  const bundledServer = path.join(appRoot, 'dist-server', 'server.cjs');
   const env = {
     ...process.env,
     PORT: String(PORT),
@@ -56,12 +59,23 @@ function startBackendServer() {
     DISABLE_HMR: 'true',
   };
 
-  serverProc = spawn(tsxBin, ['tsx', 'server.ts'], {
-    cwd: app.isPackaged ? app.getAppPath() : appRoot,
-    env,
-    stdio: 'inherit',
-    windowsHide: true,
-  });
+  if (fs.existsSync(bundledServer)) {
+    // Runs using Electron's embedded Node runtime — no Node.js install needed on user PC
+    serverProc = spawn(process.execPath, [bundledServer], {
+      cwd: appRoot,
+      env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  } else {
+    const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+    serverProc = spawn(npxBin, ['tsx', 'server.ts'], {
+      cwd: appRoot,
+      env,
+      stdio: 'inherit',
+      windowsHide: true,
+    });
+  }
 
   serverProc.on('exit', (code) => {
     if (code && code !== 0 && mainWindow) {
@@ -116,11 +130,15 @@ function createWindow() {
 
 app.whenReady().then(async () => {
   try {
-    startBackendServer();
-    await waitForServer();
+    const alreadyUp = await checkHealthOnce();
+    if (!alreadyUp) {
+      startBackendServer();
+      await waitForServer();
+    }
     createWindow();
   } catch (err) {
     console.error('[Zara Electron] Startup error:', err);
+    dialog.showErrorBox('Zara OS Startup Error', err instanceof Error ? err.message : String(err));
     app.quit();
   }
 

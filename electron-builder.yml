@@ -1,0 +1,34 @@
+appId: com.zaraos.desktop
+productName: Zara OS
+copyright: Copyright © 2026 Zara OS
+asar: false
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/**/*
+  - public/pwa-512x512.png
+  - public/Zara-OS-Assistant.bat
+  - public/zara_pc_agent.py
+  - package.json
+  - "!**/node_modules/**"
+  - "!**/.aistudio/**"
+  - "!**/public/assets/aistudio/**"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: public/pwa-512x512.png
+  artifactName: Zara-OS-${version}-${arch}-${target}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Zara OS
