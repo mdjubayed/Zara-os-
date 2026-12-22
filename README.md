@@ -65,10 +65,11 @@ A ready-to-use GitHub Actions workflow is included at `.github/workflows/build-w
 
 ### Local Desktop Build from VS Code (Optional)
 ```bash
+npm install --legacy-peer-deps
 npm run build
 npx esbuild server.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist-server/server.cjs --external:vite
-npm install --no-save electron electron-builder
-npx electron-builder --win --x64 --config electron-builder.yml -c.extraMetadata.main=electron/main.cjs -c.extraMetadata.version=1.0.0
+npm install --no-save --legacy-peer-deps electron electron-builder
+npx electron-builder --win --x64 --config electron-builder.yml
 ```
 Your installers will appear inside `release/`.
 
