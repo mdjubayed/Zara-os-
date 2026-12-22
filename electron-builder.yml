@@ -2,9 +2,12 @@ appId: com.zaraos.desktop
 productName: Zara OS
 copyright: Copyright © 2026 Zara OS
 asar: false
+npmRebuild: false
 extraMetadata:
   main: electron/main.cjs
   version: 1.0.0
+  description: Zara OS Hybrid AI Automation Desktop Software
+  author: Zara OS
 directories:
   output: release
 files:
@@ -27,11 +30,13 @@ win:
       arch:
         - x64
   icon: public/pwa-512x512.png
-  artifactName: Zara-OS-${version}-${arch}-${target}.${ext}
 nsis:
+  artifactName: Zara-OS-${version}-${arch}-Setup.${ext}
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Zara OS
+portable:
+  artifactName: Zara-OS-${version}-${arch}-Portable.${ext}
