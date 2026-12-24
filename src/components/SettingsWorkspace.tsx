@@ -11,18 +11,41 @@ import {
   Mic,
   Monitor,
   Palette,
+  Plus,
+  Power,
   RotateCcw,
   Settings,
   Shield,
   Sliders,
+  Trash2,
   User,
   Volume2,
   Wrench,
 } from 'lucide-react';
 import { BUILT_IN_AI_PROVIDERS } from '../config/aiProviders';
 import { PERSONAS } from '../config/personas';
+import {
+  hydratePoolWithLegacySettings,
+  isLocalEndpointUrl,
+  loadActiveApiKeyId,
+  loadApiKeyPool,
+  loadVoiceApiKeyPool,
+  maskApiKey,
+  saveActiveApiKeyId,
+  saveApiKeyPool,
+  saveVoiceApiKeyPool,
+} from '../lib/apiKeyPool';
 import { speakWithPersonaVoice } from '../lib/voiceEngine';
-import type { LanguageCode, PersonaId, UserProfile, UserSettings, VoiceMood } from '../types/maya';
+import type {
+  ApiKeySlot,
+  LanguageCode,
+  PersonaId,
+  SavedAiApiKey,
+  SavedVoiceApiKey,
+  UserProfile,
+  UserSettings,
+  VoiceMood,
+} from '../types/maya';
 import { PersonaAvatar } from './PersonaAvatar';
 
 export type SettingsTabId =
@@ -105,25 +128,55 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   const [guardianSeconds, setGuardianSeconds] = useState(0);
   const [guardianStatus, setGuardianStatus] = useState('');
 
+  const [apiKeyPool, setApiKeyPool] = useState<SavedAiApiKey[]>(() =>
+    profile.settings.aiApiKeys && profile.settings.aiApiKeys.length > 0
+      ? profile.settings.aiApiKeys
+      : hydratePoolWithLegacySettings(loadApiKeyPool(), profile.settings)
+  );
+  const [activeApiKeyId, setActiveApiKeyId] = useState<string>(
+    () => profile.settings.activeApiKeyId || loadActiveApiKeyId() || ''
+  );
+  const [revealedKeyIds, setRevealedKeyIds] = useState<Record<string, boolean>>({});
+  const [keyTestStates, setKeyTestStates] = useState<
+    Record<string, { status: 'testing' | 'success' | 'error'; message?: string; latencyMs?: number }>
+  >({});
+
   const [selectedProviderId, setSelectedProviderId] = useState<string>('auto');
+  const [newKeyLabel, setNewKeyLabel] = useState('');
   const [smartApiKeyInput, setSmartApiKeyInput] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
   const [customBaseUrlInput, setCustomBaseUrlInput] = useState('');
+  const [customModelInput, setCustomModelInput] = useState('');
   const [autoConnectState, setAutoConnectState] = useState<{
     status: 'idle' | 'connecting' | 'success' | 'warning' | 'error';
     message?: string;
     latencyMs?: number;
     canSaveAnyway?: {
-      slot: 'ollama' | 'omniroute' | 'freellm';
+      providerId: string;
+      slot: ApiKeySlot;
       baseUrl: string;
       model: string;
       providerName: string;
       apiKey: string;
+      label: string;
     };
   }>({ status: 'idle' });
-  const [elevenLabsApiKeyInput, setElevenLabsApiKeyInput] = useState(
-    profile.settings.elevenLabsApiKey ?? ''
+  const [elevenLabsApiKeyInput, setElevenLabsApiKeyInput] = useState('');
+  const [showElevenLabsKey, setShowElevenLabsKey] = useState(false);
+  const [voiceApiKeyPool, setVoiceApiKeyPool] = useState<SavedVoiceApiKey[]>(() =>
+    profile.settings.voiceApiKeys && profile.settings.voiceApiKeys.length > 0
+      ? profile.settings.voiceApiKeys
+      : loadVoiceApiKeyPool()
   );
+  const [newVoiceLabel, setNewVoiceLabel] = useState('');
+  const [revealedVoiceKeyIds, setRevealedVoiceKeyIds] = useState<Record<string, boolean>>({});
+  const [voiceKeyTestStates, setVoiceKeyTestStates] = useState<
+    Record<string, { status: 'testing' | 'success' | 'error'; message?: string; latencyMs?: number }>
+  >({});
+  const [voiceAddState, setVoiceAddState] = useState<{
+    status: 'idle' | 'adding' | 'success' | 'warning' | 'error';
+    message?: string;
+  }>({ status: 'idle' });
 
   const [testStates, setTestStates] = useState<
     Record<string, { status: 'idle' | 'testing' | 'success' | 'error'; message?: string; latencyMs?: number }>
@@ -132,35 +185,126 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   const selectedBuiltIn =
     BUILT_IN_AI_PROVIDERS.find((p) => p.id === selectedProviderId) ?? BUILT_IN_AI_PROVIDERS[0];
 
-  const saveSlotSettings = async (params: {
-    slot: 'ollama' | 'omniroute' | 'freellm';
-    baseUrl: string;
-    apiKey: string;
-    model: string;
-  }): Promise<{ savedCloud: boolean; cloudError?: string }> => {
-    const nextSettings: UserSettings = { ...profile.settings, activeAiProvider: params.slot };
-    if (params.slot === 'ollama') {
-      nextSettings.ollamaEndpoint = params.baseUrl;
-      nextSettings.ollamaApiKey = params.apiKey;
-      nextSettings.ollamaModel = params.model;
-    } else if (params.slot === 'omniroute') {
-      nextSettings.omniRouteEndpoint = params.baseUrl;
-      nextSettings.omniRouteApiKey = params.apiKey;
-      nextSettings.omniRouteModel = params.model;
-    } else {
-      nextSettings.freeLlmEndpoint = params.baseUrl;
-      nextSettings.freeLlmApiKey = params.apiKey;
-      nextSettings.freeLlmModel = params.model;
+  const isLocalProviderId = (pid: string) =>
+    pid === 'ollama_local' ||
+    pid === 'lm_studio' ||
+    pid === 'jan_local' ||
+    pid === 'freellmapi' ||
+    pid === 'local_openai';
+
+  const showBaseUrlField =
+    selectedProviderId === 'custom' || isLocalProviderId(selectedProviderId);
+
+  const persistPoolAndSettings = async (
+    nextPool: SavedAiApiKey[],
+    nextActiveId: string,
+    extraPatch?: Partial<UserSettings>
+  ): Promise<{ savedCloud: boolean; cloudError?: string }> => {
+    setApiKeyPool(nextPool);
+    setActiveApiKeyId(nextActiveId);
+    saveApiKeyPool(nextPool);
+    saveActiveApiKeyId(nextActiveId);
+
+    const activeEntry =
+      nextPool.find((k) => k.id === nextActiveId) || nextPool.find((k) => k.enabled) || null;
+    const firstGemini = nextPool.find((k) => k.slot === 'gemini' && k.enabled && k.apiKey.trim());
+    const nextSettings: UserSettings = {
+      ...profile.settings,
+      ...extraPatch,
+      aiApiKeys: nextPool,
+      activeApiKeyId: activeEntry ? activeEntry.id : '',
+      geminiApiKey: firstGemini ? firstGemini.apiKey : '',
+    };
+
+    if (activeEntry) {
+      nextSettings.activeAiProvider = activeEntry.slot;
+      if (activeEntry.slot === 'ollama') {
+        nextSettings.ollamaEndpoint = activeEntry.baseUrl;
+        nextSettings.ollamaApiKey = activeEntry.apiKey;
+        nextSettings.ollamaModel = activeEntry.model;
+      } else if (activeEntry.slot === 'omniroute') {
+        nextSettings.omniRouteEndpoint = activeEntry.baseUrl;
+        nextSettings.omniRouteApiKey = activeEntry.apiKey;
+        nextSettings.omniRouteModel = activeEntry.model;
+      } else if (activeEntry.slot === 'freellm') {
+        nextSettings.freeLlmEndpoint = activeEntry.baseUrl;
+        nextSettings.freeLlmApiKey = activeEntry.apiKey;
+        nextSettings.freeLlmModel = activeEntry.model;
+      }
+    } else if (serverHealth?.geminiConfigured) {
+      nextSettings.activeAiProvider = 'gemini';
     }
+
     try {
       await onUpdateProfile({ settings: nextSettings });
       return { savedCloud: true };
     } catch (err) {
       return {
         savedCloud: false,
-        cloudError: err instanceof Error ? err.message : 'Cloud sync failed (saved locally for this session).',
+        cloudError:
+          err instanceof Error
+            ? err.message
+            : 'Cloud sync warning (saved locally on this device).',
       };
     }
+  };
+
+  const addKeyToPoolAndActivate = async (params: {
+    providerId: string;
+    providerName: string;
+    slot: ApiKeySlot;
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    label?: string;
+  }): Promise<{ savedCloud: boolean; cloudError?: string; entry: SavedAiApiKey }> => {
+    const cleanUrl = params.baseUrl.trim();
+    const cleanKey = params.apiKey.trim();
+    const cleanModel = (params.model || '').trim() || 'auto';
+    const isLocal = isLocalEndpointUrl(cleanUrl);
+    const labelBase =
+      (params.label || '').trim() ||
+      params.providerName ||
+      selectedBuiltIn.label ||
+      'API Key';
+
+    const existingIdx = apiKeyPool.findIndex(
+      (k) =>
+        k.baseUrl.toLowerCase() === cleanUrl.toLowerCase() &&
+        k.apiKey === cleanKey &&
+        k.slot === params.slot
+    );
+
+    let nextPool: SavedAiApiKey[];
+    let entry: SavedAiApiKey;
+    if (existingIdx >= 0) {
+      entry = {
+        ...apiKeyPool[existingIdx],
+        label: (params.label || '').trim() || apiKeyPool[existingIdx].label,
+        providerId: params.providerId,
+        model: cleanModel,
+        enabled: true,
+        isLocal,
+      };
+      nextPool = apiKeyPool.map((k, idx) => (idx === existingIdx ? entry : k));
+    } else {
+      entry = {
+        id: `key_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        label: labelBase,
+        providerId: params.providerId,
+        slot: params.slot,
+        apiKey: cleanKey,
+        baseUrl: cleanUrl,
+        model: cleanModel,
+        enabled: true,
+        isLocal,
+        addedAtMs: Date.now(),
+      };
+      nextPool = [...apiKeyPool, entry];
+    }
+
+    const saveRes = await persistPoolAndSettings(nextPool, entry.id);
+    return { ...saveRes, entry };
   };
 
   const handleAutoConnect = async () => {
@@ -169,71 +313,43 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
       .replace(/^['"`]+|['"`]+$/g, '')
       .replace(/^Bearer\s+/i, '')
       .trim();
+    const effectiveBaseUrl =
+      (customBaseUrlInput || '').trim() || selectedBuiltIn.baseUrl || '';
+    const effectiveModel = (customModelInput || '').trim();
+    const isLocalTarget =
+      isLocalProviderId(selectedProviderId) || isLocalEndpointUrl(effectiveBaseUrl);
 
-    if (trimmedKey.length > 200) {
+    if (trimmedKey.length > 260) {
       setAutoConnectState({
         status: 'error',
-        message: 'API key is longer than 200 characters. Check if extra text was pasted.',
+        message: 'API key looks too long. Please check if extra text was pasted.',
       });
       return;
     }
 
-    if (selectedProviderId === 'ollama_local') {
-      setAutoConnectState({ status: 'connecting', message: 'Checking Local Ollama on your PC...' });
-      try {
-        const t0 = Date.now();
-        const headers: Record<string, string> = {};
-        if (trimmedKey) headers['Authorization'] = `Bearer ${trimmedKey}`;
-        const localR = await fetch('http://localhost:11434/api/tags', {
-          headers,
-          signal: AbortSignal.timeout(3000),
-        });
-        if (!localR.ok) throw new Error(`Local Ollama responded ${localR.status}`);
-        const d = (await localR.json()) as { models?: Array<{ name?: string }> };
-        const firstModel = d.models?.[0]?.name || 'llama3';
-        const saveRes = await saveSlotSettings({
-          slot: 'ollama',
-          baseUrl: 'http://localhost:11434',
-          apiKey: trimmedKey,
-          model: firstModel,
-        });
-        setAutoConnectState({
-          status: saveRes.savedCloud ? 'success' : 'warning',
-          message: `Connected to Local Ollama! Auto-selected model: ${firstModel}${saveRes.cloudError ? ` (Warning: ${saveRes.cloudError})` : ''}`,
-          latencyMs: Date.now() - t0,
-        });
-        setSmartApiKeyInput('');
-      } catch {
-        setAutoConnectState({
-          status: 'error',
-          message: 'Cannot reach Local Ollama at http://localhost:11434 on your PC. Make sure Ollama is running (or select Ollama Cloud instead).',
-          canSaveAnyway: {
-            slot: 'ollama',
-            baseUrl: 'http://localhost:11434',
-            model: 'llama3',
-            providerName: 'Local Ollama',
-            apiKey: trimmedKey,
-          },
-        });
-      }
+    if (!trimmedKey && !isLocalTarget) {
+      setAutoConnectState({
+        status: 'error',
+        message:
+          'Please paste your API key first (or choose a Local PC server like Ollama, LM Studio, or Jan AI).',
+      });
       return;
     }
-
-    if (!trimmedKey) {
-      setAutoConnectState({ status: 'error', message: 'Please paste your API key first.' });
-      return;
-    }
-    if (selectedProviderId === 'custom' && !customBaseUrlInput.trim()) {
-      setAutoConnectState({ status: 'error', message: 'Please enter your Custom Base URL.' });
+    if (selectedProviderId === 'custom' && !effectiveBaseUrl) {
+      setAutoConnectState({
+        status: 'error',
+        message: 'Please enter your Custom Base URL (e.g. http://localhost:8000/v1 or https://api.example.com/v1).',
+      });
       return;
     }
 
     setAutoConnectState({
       status: 'connecting',
-      message:
-        selectedProviderId === 'auto'
-          ? 'Auto-detecting provider & selecting best working model...'
-          : `Connecting to ${selectedBuiltIn.label} & selecting best model...`,
+      message: isLocalTarget
+        ? `Checking local server (${effectiveBaseUrl || selectedBuiltIn.baseUrl})...`
+        : selectedProviderId === 'auto'
+          ? 'Auto-detecting provider (Gemini / Cloud) & selecting best model...'
+          : `Connecting to ${selectedBuiltIn.label} & verifying key...`,
     });
 
     try {
@@ -243,15 +359,15 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
         body: JSON.stringify({
           apiKey: trimmedKey,
           providerId: selectedProviderId,
-          customBaseUrl: selectedProviderId === 'custom' ? customBaseUrlInput.trim() : undefined,
+          customBaseUrl: showBaseUrlField ? effectiveBaseUrl : undefined,
         }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
         status?: number;
-        isGeminiKey?: boolean;
+        providerId?: string;
         providerName?: string;
-        slot?: 'ollama' | 'omniroute' | 'freellm';
+        slot?: ApiKeySlot;
         baseUrl?: string;
         model?: string;
         suggestedModel?: string;
@@ -260,54 +376,121 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
         error?: string;
       };
 
-      if (res.ok && data.ok && data.slot && data.baseUrl && data.model) {
-        const saveRes = await saveSlotSettings({
-          slot: data.slot,
-          baseUrl: data.baseUrl,
-          apiKey: trimmedKey,
-          model: data.model,
-        });
-        setAutoConnectState({
-          status: saveRes.savedCloud ? 'success' : 'warning',
-          message: `${data.providerName || 'Provider'} connected & activated! Auto-selected model: ${data.model}${data.models && data.models.length > 0 ? ` (${data.models.length} models found)` : ''}${saveRes.cloudError ? ` · Cloud sync warning: ${saveRes.cloudError}` : ''}`,
-          latencyMs: data.latencyMs,
-        });
-        setSmartApiKeyInput('');
-        setCustomBaseUrlInput('');
-        return;
-      }
-
-      // If key was recognized (402 credits / 429 rate limit), save it immediately with a clear warning
-      if (
-        (data.status === 402 || data.status === 429) &&
-        data.slot &&
-        data.baseUrl
-      ) {
-        const chosenModel = data.suggestedModel || data.models?.[0] || 'auto';
-        await saveSlotSettings({
+      if (res.ok && data.ok && data.slot && data.baseUrl) {
+        const chosenModel = effectiveModel || data.model || data.suggestedModel || 'auto';
+        const saveRes = await addKeyToPoolAndActivate({
+          providerId: data.providerId || selectedProviderId,
+          providerName: data.providerName || selectedBuiltIn.label,
           slot: data.slot,
           baseUrl: data.baseUrl,
           apiKey: trimmedKey,
           model: chosenModel,
+          label: newKeyLabel,
         });
         setAutoConnectState({
-          status: 'warning',
-          message: `${data.providerName || 'Provider'} key saved (model: ${chosenModel}), but live test returned: ${data.error}`,
+          status: saveRes.savedCloud ? 'success' : 'warning',
+          message: `${saveRes.entry.label} added & activated! Model: ${chosenModel}${data.models && data.models.length > 0 ? ` (${data.models.length} models found)` : ''}`,
           latencyMs: data.latencyMs,
         });
         setSmartApiKeyInput('');
+        setNewKeyLabel('');
+        setCustomModelInput('');
+        if (selectedProviderId === 'custom') setCustomBaseUrlInput('');
         return;
       }
 
-      // Build "Save Key Anyway" candidate when provider or custom URL is known (and it's not a Google/Gemini key)
-      const fallbackSave =
-        !data.isGeminiKey && selectedProviderId !== 'auto'
-          ? {
-              slot: data.slot || selectedBuiltIn.slot,
-              baseUrl: data.baseUrl || (selectedProviderId === 'custom' ? customBaseUrlInput.trim() : selectedBuiltIn.baseUrl),
-              model: data.suggestedModel || selectedBuiltIn.preferredModels[0] || 'gpt-4o-mini',
-              providerName: data.providerName || selectedBuiltIn.label,
+      // Direct browser fallback for local Ollama if hosted backend couldn't reach user PC
+      if (selectedProviderId === 'ollama_local') {
+        try {
+          const t0 = Date.now();
+          const localBase = (effectiveBaseUrl || 'http://localhost:11434').replace(/\/+$/, '');
+          const headers: Record<string, string> = {};
+          if (trimmedKey) headers['Authorization'] = `Bearer ${trimmedKey}`;
+          const localR = await fetch(`${localBase}/api/tags`, {
+            headers,
+            signal: AbortSignal.timeout(3000),
+          });
+          if (localR.ok) {
+            const d = (await localR.json()) as { models?: Array<{ name?: string }> };
+            const firstModel = effectiveModel || d.models?.[0]?.name || 'llama3';
+            await addKeyToPoolAndActivate({
+              providerId: 'ollama_local',
+              providerName: 'Local Ollama',
+              slot: 'ollama',
+              baseUrl: localBase,
               apiKey: trimmedKey,
+              model: firstModel,
+              label: newKeyLabel,
+            });
+            setAutoConnectState({
+              status: 'success',
+              message: `Local Ollama connected & added! Model: ${firstModel}`,
+              latencyMs: Date.now() - t0,
+            });
+            setSmartApiKeyInput('');
+            setNewKeyLabel('');
+            setCustomModelInput('');
+            return;
+          }
+        } catch {
+          // fall through to error + Save Anyway
+        }
+      }
+
+      // Key recognized (402 credits / 429 rate limit) — save to pool immediately so auto-switch can use it
+      if ((data.status === 402 || data.status === 429) && data.slot && data.baseUrl) {
+        const chosenModel = effectiveModel || data.suggestedModel || data.models?.[0] || 'auto';
+        await addKeyToPoolAndActivate({
+          providerId: data.providerId || selectedProviderId,
+          providerName: data.providerName || selectedBuiltIn.label,
+          slot: data.slot,
+          baseUrl: data.baseUrl,
+          apiKey: trimmedKey,
+          model: chosenModel,
+          label: newKeyLabel,
+        });
+        setAutoConnectState({
+          status: 'warning',
+          message: `${data.providerName || 'Key'} saved to your pool (model: ${chosenModel}), but live test returned: ${data.error}`,
+          latencyMs: data.latencyMs,
+        });
+        setSmartApiKeyInput('');
+        setNewKeyLabel('');
+        setCustomModelInput('');
+        return;
+      }
+
+      // Allow saving ANY key (including Gemini, FreeLLMAPI, or local servers) even if offline or rate-limited
+      const inferredGemini = trimmedKey.startsWith('AIza') || trimmedKey.startsWith('AQ.');
+      const inferredFreeLlmApi = /^freellmapi-/i.test(trimmedKey);
+      const fallbackSave =
+        selectedProviderId !== 'auto' || inferredGemini || inferredFreeLlmApi
+          ? {
+              providerId:
+                data.providerId ||
+                (inferredGemini ? 'gemini' : inferredFreeLlmApi ? 'freellmapi' : selectedProviderId),
+              slot: (data.slot || (inferredGemini ? 'gemini' : selectedBuiltIn.slot)) as ApiKeySlot,
+              baseUrl:
+                data.baseUrl ||
+                (inferredGemini
+                  ? 'https://generativelanguage.googleapis.com/v1beta'
+                  : inferredFreeLlmApi
+                    ? effectiveBaseUrl || 'http://localhost:3001/v1'
+                    : effectiveBaseUrl),
+              model:
+                effectiveModel ||
+                data.suggestedModel ||
+                (inferredGemini ? 'gemini-2.5-flash' : inferredFreeLlmApi ? 'auto' : selectedBuiltIn.preferredModels[0]) ||
+                'auto',
+              providerName:
+                data.providerName ||
+                (inferredGemini
+                  ? 'Google Gemini'
+                  : inferredFreeLlmApi
+                    ? 'FreeLLMAPI'
+                    : selectedBuiltIn.label),
+              apiKey: trimmedKey,
+              label: newKeyLabel,
             }
           : undefined;
 
@@ -318,38 +501,259 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
         canSaveAnyway: fallbackSave,
       });
     } catch (err) {
+      const inferredGemini = trimmedKey.startsWith('AIza') || trimmedKey.startsWith('AQ.');
       setAutoConnectState({
         status: 'error',
         message: err instanceof Error ? err.message : 'Network error connecting provider.',
         canSaveAnyway:
-          selectedProviderId !== 'auto'
+          selectedProviderId !== 'auto' || inferredGemini
             ? {
-                slot: selectedBuiltIn.slot,
-                baseUrl: selectedProviderId === 'custom' ? customBaseUrlInput.trim() : selectedBuiltIn.baseUrl,
-                model: selectedBuiltIn.preferredModels[0] || 'gpt-4o-mini',
-                providerName: selectedBuiltIn.label,
+                providerId: inferredGemini ? 'gemini' : selectedProviderId,
+                slot: inferredGemini ? 'gemini' : selectedBuiltIn.slot,
+                baseUrl: inferredGemini
+                  ? 'https://generativelanguage.googleapis.com/v1beta'
+                  : effectiveBaseUrl,
+                model:
+                  effectiveModel ||
+                  (inferredGemini ? 'gemini-2.5-flash' : selectedBuiltIn.preferredModels[0]) ||
+                  'auto',
+                providerName: inferredGemini ? 'Google Gemini' : selectedBuiltIn.label,
                 apiKey: trimmedKey,
+                label: newKeyLabel,
               }
             : undefined,
       });
     }
   };
 
-  const handleDisconnectSlot = (slot: 'ollama' | 'omniroute' | 'freellm') => {
-    const next: UserSettings = { ...profile.settings };
-    if (slot === 'ollama') {
-      next.ollamaApiKey = '';
-      next.ollamaEndpoint = 'http://localhost:11434';
-      next.ollamaModel = 'llama3';
-    } else if (slot === 'omniroute') {
-      next.omniRouteApiKey = '';
+  const handleActivatePoolKey = (keyItem: SavedAiApiKey) => {
+    const nextPool = apiKeyPool.map((k) =>
+      k.id === keyItem.id ? { ...k, enabled: true } : k
+    );
+    void persistPoolAndSettings(nextPool, keyItem.id);
+  };
+
+  const handleTogglePoolKey = (keyItem: SavedAiApiKey) => {
+    const nextEnabled = !keyItem.enabled;
+    const nextPool = apiKeyPool.map((k) =>
+      k.id === keyItem.id ? { ...k, enabled: nextEnabled } : k
+    );
+    let nextActive = activeApiKeyId;
+    if (!nextEnabled && activeApiKeyId === keyItem.id) {
+      nextActive = nextPool.find((k) => k.enabled)?.id || '';
+    } else if (nextEnabled && !activeApiKeyId) {
+      nextActive = keyItem.id;
+    }
+    void persistPoolAndSettings(nextPool, nextActive);
+  };
+
+  const persistVoicePool = (nextPool: SavedVoiceApiKey[]) => {
+    setVoiceApiKeyPool(nextPool);
+    saveVoiceApiKeyPool(nextPool);
+    const firstEnabled = nextPool.find((k) => k.enabled && k.apiKey.trim());
+    const primaryKey = firstEnabled ? firstEnabled.apiKey : '';
+    updateSettings({ elevenLabsApiKey: primaryKey, voiceApiKeys: nextPool });
+  };
+
+  const handleAddVoiceKey = async () => {
+    const cleanKey = elevenLabsApiKeyInput
+      .trim()
+      .replace(/^['"`]+|['"`]+$/g, '')
+      .replace(/^Bearer\s+/i, '')
+      .trim();
+    if (!cleanKey) {
+      setVoiceAddState({ status: 'error', message: 'Paste a Voice API key (ElevenLabs) first.' });
+      return;
+    }
+    setVoiceAddState({ status: 'adding', message: 'Adding & checking voice key...' });
+    const count = voiceApiKeyPool.length + 1;
+    const label = newVoiceLabel.trim() || `ElevenLabs Voice #${count}`;
+    const existingIdx = voiceApiKeyPool.findIndex((k) => k.apiKey === cleanKey);
+    let entry: SavedVoiceApiKey;
+    let nextPool: SavedVoiceApiKey[];
+    if (existingIdx >= 0) {
+      entry = {
+        ...voiceApiKeyPool[existingIdx],
+        label: newVoiceLabel.trim() || voiceApiKeyPool[existingIdx].label,
+        enabled: true,
+      };
+      nextPool = voiceApiKeyPool.map((k, i) => (i === existingIdx ? entry : k));
     } else {
-      next.freeLlmApiKey = '';
+      entry = {
+        id: `voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        label,
+        apiKey: cleanKey,
+        enabled: true,
+        addedAtMs: Date.now(),
+      };
+      nextPool = [entry, ...voiceApiKeyPool];
     }
-    if (next.activeAiProvider === slot) {
-      next.activeAiProvider = 'gemini';
+
+    try {
+      const res = await fetch('/api/ai/test-provider', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'elevenlabs', apiKey: cleanKey }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string; latencyMs?: number };
+      persistVoicePool(nextPool);
+      setElevenLabsApiKeyInput('');
+      setNewVoiceLabel('');
+      if (res.ok && data.ok) {
+        setVoiceAddState({
+          status: 'success',
+          message: `${entry.label} added & verified!`,
+        });
+      } else {
+        setVoiceAddState({
+          status: 'warning',
+          message: `${entry.label} saved to voice pool (${data.error || 'live check skipped — auto-fallback enabled'}).`,
+        });
+      }
+    } catch {
+      persistVoicePool(nextPool);
+      setElevenLabsApiKeyInput('');
+      setNewVoiceLabel('');
+      setVoiceAddState({
+        status: 'warning',
+        message: `${entry.label} saved locally. Auto-fallback voice stays active.`,
+      });
     }
-    void onUpdateProfile({ settings: next });
+  };
+
+  const handleToggleVoiceKey = (item: SavedVoiceApiKey) => {
+    const nextPool = voiceApiKeyPool.map((k) =>
+      k.id === item.id ? { ...k, enabled: !k.enabled } : k
+    );
+    persistVoicePool(nextPool);
+  };
+
+  const handleDeleteVoiceKey = (item: SavedVoiceApiKey) => {
+    const nextPool = voiceApiKeyPool.filter((k) => k.id !== item.id);
+    persistVoicePool(nextPool);
+  };
+
+  const handleTestVoiceKey = async (item: SavedVoiceApiKey) => {
+    setVoiceKeyTestStates((prev) => ({
+      ...prev,
+      [item.id]: { status: 'testing', message: 'Testing...' },
+    }));
+    try {
+      const res = await fetch('/api/ai/test-provider', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'elevenlabs', apiKey: item.apiKey }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string; latencyMs?: number };
+      setVoiceKeyTestStates((prev) => ({
+        ...prev,
+        [item.id]: {
+          status: res.ok && data.ok ? 'success' : 'error',
+          message: res.ok && data.ok ? data.message || 'Voice key active' : data.error || 'Verification failed',
+          latencyMs: data.latencyMs,
+        },
+      }));
+    } catch (err) {
+      setVoiceKeyTestStates((prev) => ({
+        ...prev,
+        [item.id]: {
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Network error',
+        },
+      }));
+    }
+  };
+
+  const handleDeletePoolKey = (keyItem: SavedAiApiKey) => {
+    const nextPool = apiKeyPool.filter((k) => k.id !== keyItem.id);
+    const nextActive =
+      activeApiKeyId === keyItem.id
+        ? nextPool.find((k) => k.enabled)?.id || nextPool[0]?.id || ''
+        : activeApiKeyId;
+
+    const legacyClear: Partial<UserSettings> = {};
+    if (keyItem.slot === 'ollama' && profile.settings.ollamaApiKey === keyItem.apiKey) {
+      legacyClear.ollamaApiKey = '';
+      legacyClear.ollamaEndpoint = 'http://localhost:11434';
+      legacyClear.ollamaModel = 'llama3';
+    } else if (
+      keyItem.slot === 'omniroute' &&
+      profile.settings.omniRouteApiKey === keyItem.apiKey
+    ) {
+      legacyClear.omniRouteApiKey = '';
+    } else if (
+      keyItem.slot === 'freellm' &&
+      profile.settings.freeLlmApiKey === keyItem.apiKey
+    ) {
+      legacyClear.freeLlmApiKey = '';
+    }
+    void persistPoolAndSettings(nextPool, nextActive, legacyClear);
+  };
+
+  const handleTestPoolKey = async (keyItem: SavedAiApiKey) => {
+    setKeyTestStates((prev) => ({
+      ...prev,
+      [keyItem.id]: { status: 'testing', message: 'Testing...' },
+    }));
+    try {
+      if (keyItem.slot === 'gemini') {
+        const res = await fetch('/api/ai/test-provider', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: 'gemini', apiKey: keyItem.apiKey }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          message?: string;
+          error?: string;
+          latencyMs?: number;
+        };
+        setKeyTestStates((prev) => ({
+          ...prev,
+          [keyItem.id]: {
+            status: res.ok && data.ok ? 'success' : 'error',
+            message: res.ok && data.ok ? data.message || 'Verified!' : data.error || 'Failed',
+            latencyMs: data.latencyMs,
+          },
+        }));
+        return;
+      }
+
+      const res = await fetch('/api/ai/auto-connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: keyItem.apiKey,
+          providerId: keyItem.providerId || 'custom',
+          customBaseUrl: keyItem.baseUrl,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        model?: string;
+        error?: string;
+        latencyMs?: number;
+      };
+      setKeyTestStates((prev) => ({
+        ...prev,
+        [keyItem.id]: {
+          status: res.ok && data.ok ? 'success' : 'error',
+          message:
+            res.ok && data.ok
+              ? `Working (${data.model || keyItem.model})`
+              : data.error || 'Connection failed',
+          latencyMs: data.latencyMs,
+        },
+      }));
+    } catch (err) {
+      setKeyTestStates((prev) => ({
+        ...prev,
+        [keyItem.id]: {
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Network error',
+        },
+      }));
+    }
   };
 
   const runProviderTest = async (provider: 'gemini' | 'elevenlabs') => {
@@ -404,12 +808,22 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     setNameInput(profile.displayName);
     setWakeWordInput(profile.settings.wakeWord);
     setCustomPromptInput(profile.settings.customPersonaPrompt || '');
-    setElevenLabsApiKeyInput(profile.settings.elevenLabsApiKey ?? '');
+    if (profile.settings.aiApiKeys && profile.settings.aiApiKeys.length > 0) {
+      setApiKeyPool(profile.settings.aiApiKeys);
+    }
+    if (profile.settings.voiceApiKeys && profile.settings.voiceApiKeys.length > 0) {
+      setVoiceApiKeyPool(profile.settings.voiceApiKeys);
+    }
+    if (profile.settings.activeApiKeyId) {
+      setActiveApiKeyId(profile.settings.activeApiKeyId);
+    }
   }, [
     profile.displayName,
     profile.settings.wakeWord,
     profile.settings.customPersonaPrompt,
-    profile.settings.elevenLabsApiKey,
+    profile.settings.aiApiKeys,
+    profile.settings.voiceApiKeys,
+    profile.settings.activeApiKeyId,
   ]);
 
   useEffect(() => {
@@ -886,72 +1300,22 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               </div>
             </div>
 
-            <div className="space-y-3 pt-3 border-t border-black/10 dark:border-white/10">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs font-semibold text-slate-300">
-                  ElevenLabs API Key (Ultra-Realistic Custom Voice)
-                </label>
-                <button
-                  type="button"
-                  onClick={() => void runProviderTest('elevenlabs')}
-                  disabled={testStates.elevenlabs?.status === 'testing' || !profile.settings.elevenLabsApiKey?.trim()}
-                  className="px-2.5 py-1 rounded-lg border border-black/10 dark:border-white/10 hover:border-sky-500/50 bg-black/5 dark:bg-white/5 text-[11px] font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-                >
-                  {testStates.elevenlabs?.status === 'testing' ? (
-                    <Loader2 className="w-3 h-3 animate-spin text-sky-400" />
-                  ) : testStates.elevenlabs?.status === 'success' ? (
-                    <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                  ) : testStates.elevenlabs?.status === 'error' ? (
-                    <AlertCircle className="w-3 h-3 text-rose-400" />
-                  ) : null}
-                  <span>Verify API Key</span>
-                </button>
-              </div>
-
-              <div className="flex gap-2">
-                <input
-                  type="password"
-                  placeholder="sk_..."
-                  value={elevenLabsApiKeyInput}
-                  onChange={(e) => {
-                    setElevenLabsApiKeyInput(e.target.value);
-                    updateSettings({ elevenLabsApiKey: e.target.value });
-                  }}
-                  className="flex-1 px-3 py-2 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#090B0F] text-xs font-mono"
-                />
-              </div>
-
-              {testStates.elevenlabs && (
-                <div
-                  className={`p-2.5 rounded-xl border text-xs flex items-start gap-2 ${
-                    testStates.elevenlabs.status === 'success'
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                      : testStates.elevenlabs.status === 'error'
-                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
-                      : 'border-sky-500/30 bg-sky-500/10 text-sky-300'
-                  }`}
-                >
-                  {testStates.elevenlabs.status === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                  ) : testStates.elevenlabs.status === 'error' ? (
-                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0 mt-0.5" />
-                  )}
-                  <div className="leading-snug break-words flex-1">
-                    {testStates.elevenlabs.message}
-                    {testStates.elevenlabs.latencyMs !== undefined && (
-                      <span className="ml-2 font-mono text-[10px] opacity-75">
-                        ({testStates.elevenlabs.latencyMs}ms)
-                      </span>
-                    )}
-                  </div>
+            <div className="p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div>
+                <div className="font-semibold text-slate-200">
+                  Voice API Keys ({voiceApiKeyPool.filter((k) => k.enabled).length} active)
                 </div>
-              )}
-
-              <p className="text-[11px] text-slate-400">
-                When provided, Zara OS uses ElevenLabs API for speech synthesis. Voices map automatically (Kore/Zara=Rachel Female, Zephyr/Friday=Domi Female, Fenrir/Venom=Adam Deep Male, Charon/Jarvis=Antoni Male, Puck/Ultron=Arnold Mechanic Male).
-              </p>
+                <div className="text-[11px] text-slate-400">
+                  Manage ElevenLabs Voice API keys and automatic voice failover inside AI Engine.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('ai')}
+                className="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-[11px] font-medium"
+              >
+                Manage Voice Keys
+              </button>
             </div>
 
             <div className="text-xs text-slate-400 space-y-1 pt-2">
@@ -966,87 +1330,72 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
         )}
 
         {tab === 'ai' && (
-          <div className="space-y-4">
-            <h3 className="text-base font-semibold">AI Engine — Just Paste Your API Key</h3>
-
-            {/* Primary Server Gemini */}
-            <div className="p-4 rounded-xl border border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-[#090B0F] space-y-2 text-xs">
-              <div className="flex flex-wrap justify-between items-center gap-2">
-                <div className="space-y-0.5">
-                  <div className="font-semibold text-slate-200 flex items-center gap-2">
-                    <span>Gemini (Built-in Server Engine)</span>
-                    <span className={serverHealth?.geminiConfigured ? 'text-emerald-400 font-normal' : 'text-amber-400 font-normal'}>
-                      {serverHealth?.geminiConfigured ? '· Active' : '· Pending Secret'}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    Managed securely via AI Studio <span className="text-slate-200 font-medium">Settings → Secrets</span> (<span className="font-mono">GEMINI_API_KEY</span>)
-                  </div>
+          <div className="space-y-5">
+            {/* SECTION 1: Any AI API Key (Unified Pool with Silent Auto-Switch) */}
+            <div className="p-5 rounded-2xl border border-sky-500/30 bg-sky-500/[0.04] dark:bg-[#070C18] space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-semibold text-slate-100">
+                    1. AI API Keys (Any Provider)
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Add as many keys as you want — Google Gemini, FreeLLMAPI, Local Ollama, LM Studio, Groq, OpenRouter, NVIDIA NIM, GitHub Models, OpenAI, or Custom URL. If one fails, Zara automatically answers from the next key with zero errors.
+                  </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="text-[11px] font-medium text-emerald-400 whitespace-nowrap">
+                  {apiKeyPool.filter((k) => k.enabled).length} active / {apiKeyPool.length} saved
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'auto', label: 'Auto-Detect' },
+                  { id: 'gemini', label: 'Google Gemini' },
+                  { id: 'freellmapi', label: 'FreeLLMAPI' },
+                  { id: 'ollama_local', label: 'Local Ollama' },
+                  { id: 'lm_studio', label: 'LM Studio' },
+                  { id: 'ollama_cloud', label: 'Ollama Cloud' },
+                  { id: 'groq', label: 'Groq' },
+                  { id: 'openrouter', label: 'OpenRouter' },
+                  { id: 'nvidia_nim', label: 'NVIDIA NIM' },
+                  { id: 'github_models', label: 'GitHub Models' },
+                  { id: 'openai', label: 'OpenAI' },
+                  { id: 'custom', label: 'Custom URL' },
+                ].map((chip) => (
                   <button
+                    key={chip.id}
                     type="button"
-                    onClick={() => updateSettings({ activeAiProvider: 'gemini' })}
+                    onClick={() => {
+                      setSelectedProviderId(chip.id);
+                      const def = BUILT_IN_AI_PROVIDERS.find((p) => p.id === chip.id);
+                      if (def && (isLocalProviderId(chip.id) || chip.id === 'custom')) {
+                        setCustomBaseUrlInput(def.baseUrl || '');
+                      }
+                      setAutoConnectState({ status: 'idle' });
+                    }}
                     className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
-                      (profile.settings.activeAiProvider ?? 'gemini') === 'gemini'
-                        ? 'border-sky-500 bg-sky-500/20 text-sky-300'
-                        : 'border-black/10 dark:border-white/10 text-slate-300 hover:border-sky-500/50'
+                      selectedProviderId === chip.id
+                        ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                        : 'border-white/10 bg-white/5 text-slate-300 hover:border-sky-500/40'
                     }`}
                   >
-                    {(profile.settings.activeAiProvider ?? 'gemini') === 'gemini' ? 'Active' : 'Use Gemini'}
+                    {chip.label}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void runProviderTest('gemini')}
-                    disabled={testStates.gemini?.status === 'testing'}
-                    className="px-2.5 py-1 rounded-lg border border-black/10 dark:border-white/10 hover:border-sky-500/50 bg-black/5 dark:bg-white/5 text-[11px] font-medium flex items-center gap-1.5 transition-colors"
-                  >
-                    {testStates.gemini?.status === 'testing' ? (
-                      <Loader2 className="w-3 h-3 animate-spin text-sky-400" />
-                    ) : testStates.gemini?.status === 'success' ? (
-                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                    ) : testStates.gemini?.status === 'error' ? (
-                      <AlertCircle className="w-3 h-3 text-rose-400" />
-                    ) : null}
-                    <span>Verify</span>
-                  </button>
-                </div>
+                ))}
               </div>
 
-              {testStates.gemini && (
-                <div
-                  className={`p-2.5 rounded-lg border text-xs flex items-center justify-between ${
-                    testStates.gemini.status === 'success'
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                      : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
-                  }`}
-                >
-                  <span>{testStates.gemini.message}</span>
-                  {testStates.gemini.latencyMs !== undefined && (
-                    <span className="font-mono text-[10px]">{testStates.gemini.latencyMs}ms</span>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* 1-Step Smart API Key Connector */}
-            <div className="p-4 rounded-xl border border-sky-500/30 bg-sky-500/[0.04] dark:bg-[#070C18] space-y-3">
-              <div>
-                <h4 className="text-xs font-bold text-slate-200">
-                  Add Any AI API Key (All Base URLs Built-in · Auto Model)
-                </h4>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Select a provider (or leave on Auto-Detect), paste only your API key, and click Connect. Base URL and the best working chat model are picked automatically.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <div className="sm:col-span-1">
-                  <label className="block text-[11px] text-slate-400 mb-1">Provider (Base URL Built-in)</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Provider</label>
                   <select
                     value={selectedProviderId}
                     onChange={(e) => {
-                      setSelectedProviderId(e.target.value);
+                      const nextId = e.target.value;
+                      setSelectedProviderId(nextId);
+                      const def = BUILT_IN_AI_PROVIDERS.find((p) => p.id === nextId);
+                      if (def && (isLocalProviderId(nextId) || nextId === 'custom')) {
+                        setCustomBaseUrlInput(def.baseUrl || '');
+                      }
                       setAutoConnectState({ status: 'idle' });
                     }}
                     className="w-full px-3 py-2 rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] text-xs"
@@ -1059,58 +1408,87 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                   </select>
                 </div>
 
-                <div className="sm:col-span-2">
+                <div>
                   <label className="block text-[11px] text-slate-400 mb-1">
-                    API Key {selectedBuiltIn.baseUrl ? `(${selectedBuiltIn.baseUrl})` : ''}
+                    Label (optional)
                   </label>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1 min-w-0">
-                      <input
-                        type={showApiKey ? 'text' : 'password'}
-                        value={smartApiKeyInput}
-                        onChange={(e) => setSmartApiKeyInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void handleAutoConnect();
-                        }}
-                        placeholder={selectedBuiltIn.keyPlaceholder}
-                        className="w-full pl-3 pr-9 py-2 rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] text-xs font-mono focus:border-sky-500/60 focus:ring-1 focus:ring-sky-500/40 outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowApiKey((v) => !v)}
-                        aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5"
-                      >
-                        {showApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleAutoConnect()}
-                      disabled={autoConnectState.status === 'connecting'}
-                      className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-colors"
-                    >
-                      {autoConnectState.status === 'connecting' && (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      )}
-                      <span>{selectedProviderId === 'ollama_local' ? 'Connect' : 'Connect & Use'}</span>
-                    </button>
-                  </div>
+                  <input
+                    type="text"
+                    value={newKeyLabel}
+                    onChange={(e) => setNewKeyLabel(e.target.value)}
+                    placeholder="e.g. Gemini Main, FreeLLMAPI, Backup Groq"
+                    className="w-full px-3 py-2 rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] text-xs"
+                  />
                 </div>
               </div>
 
-              {selectedProviderId === 'custom' && (
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1 min-w-0">
+                  <input
+                    type={showApiKey ? 'text' : 'password'}
+                    value={smartApiKeyInput}
+                    onChange={(e) => setSmartApiKeyInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleAutoConnect();
+                    }}
+                    placeholder={selectedBuiltIn.keyPlaceholder}
+                    className="w-full pl-3 pr-9 py-2.5 rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] text-xs font-mono focus:border-sky-500/60 focus:ring-1 focus:ring-sky-500/40 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowApiKey((v) => !v)}
+                    aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5"
+                  >
+                    {showApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleAutoConnect()}
+                  disabled={autoConnectState.status === 'connecting'}
+                  className="px-4 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  {autoConnectState.status === 'connecting' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  <span>Add & Connect</span>
+                </button>
+              </div>
+
+              <div className={`grid grid-cols-1 ${showBaseUrlField ? 'sm:grid-cols-2' : ''} gap-2.5`}>
+                {showBaseUrlField && (
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Endpoint Base URL
+                    </label>
+                    <input
+                      type="text"
+                      value={customBaseUrlInput}
+                      onChange={(e) => setCustomBaseUrlInput(e.target.value)}
+                      placeholder={selectedBuiltIn.baseUrl || 'http://localhost:3001/v1'}
+                      className="w-full px-3 py-2 rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] text-xs font-mono"
+                    />
+                  </div>
+                )}
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">Custom OpenAI-Compatible Base URL</label>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Model ID (optional — auto-selected if blank)
+                  </label>
                   <input
                     type="text"
-                    value={customBaseUrlInput}
-                    onChange={(e) => setCustomBaseUrlInput(e.target.value)}
-                    placeholder="https://your-endpoint.com/v1"
+                    value={customModelInput}
+                    onChange={(e) => setCustomModelInput(e.target.value)}
+                    placeholder={
+                      selectedBuiltIn.preferredModels[0] ||
+                      'auto (e.g. gemini-2.5-flash, llama-3.3-70b-versatile)'
+                    }
                     className="w-full px-3 py-2 rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] text-xs font-mono"
                   />
                 </div>
-              )}
+              </div>
 
               {autoConnectState.status !== 'idle' && (
                 <div
@@ -1147,299 +1525,377 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                         type="button"
                         onClick={() => {
                           const target = autoConnectState.canSaveAnyway!;
-                          void saveSlotSettings({
+                          void addKeyToPoolAndActivate({
+                            providerId: target.providerId,
+                            providerName: target.providerName,
                             slot: target.slot,
                             baseUrl: target.baseUrl,
                             apiKey: target.apiKey,
                             model: target.model,
-                          }).then((res) => {
+                            label: target.label,
+                          }).then(({ entry }) => {
                             setAutoConnectState({
                               status: 'warning',
-                              message: `${target.providerName} saved (model: ${target.model}) without live verification.${res.cloudError ? ` Sync note: ${res.cloudError}` : ''}`,
+                              message: `${entry.label} saved to your AI pool (${entry.model}).`,
                             });
                             setSmartApiKeyInput('');
+                            setNewKeyLabel('');
+                            setCustomModelInput('');
                           });
                         }}
                         className="px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 text-[11px] font-medium"
                       >
-                        Save Key Anyway
+                        Save Anyway
                       </button>
                     )}
                   </div>
                 </div>
               )}
-            </div>
 
-            {/* Connected Custom Engines List */}
-            <div className="space-y-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                Connected Engines
-              </div>
-              {(
-                [
-                  {
-                    slot: 'ollama' as const,
-                    title: 'Ollama',
-                    endpoint: profile.settings.ollamaEndpoint || '',
-                    model: profile.settings.ollamaModel || '',
-                    hasKey: Boolean(profile.settings.ollamaApiKey?.trim()),
-                  },
-                  {
-                    slot: 'omniroute' as const,
-                    title: 'OpenRouter / OmniRoute',
-                    endpoint: profile.settings.omniRouteEndpoint || '',
-                    model: profile.settings.omniRouteModel || '',
-                    hasKey: Boolean(profile.settings.omniRouteApiKey?.trim()),
-                  },
-                  {
-                    slot: 'freellm' as const,
-                    title: 'Cloud API (Groq / OpenAI / DeepSeek / Custom)',
-                    endpoint: profile.settings.freeLlmEndpoint || '',
-                    model: profile.settings.freeLlmModel || '',
-                    hasKey: Boolean(profile.settings.freeLlmApiKey?.trim()),
-                  },
-                ].filter((item) => item.hasKey || (item.slot === 'ollama' && profile.settings.activeAiProvider === 'ollama'))
-              ).length === 0 ? (
-                <div className="p-3 rounded-xl border border-dashed border-black/10 dark:border-white/10 text-xs text-slate-400">
-                  No external API key connected yet. Gemini (Server) is currently active. Paste any key above to connect.
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {[
-                    {
-                      slot: 'ollama' as const,
-                      title: 'Ollama',
-                      endpoint: profile.settings.ollamaEndpoint || 'http://localhost:11434',
-                      model: profile.settings.ollamaModel || 'auto',
-                      hasKey: Boolean(profile.settings.ollamaApiKey?.trim()),
-                    },
-                    {
-                      slot: 'omniroute' as const,
-                      title: 'OpenRouter / OmniRoute',
-                      endpoint: profile.settings.omniRouteEndpoint || 'https://openrouter.ai/api/v1',
-                      model: profile.settings.omniRouteModel || 'auto',
-                      hasKey: Boolean(profile.settings.omniRouteApiKey?.trim()),
-                    },
-                    {
-                      slot: 'freellm' as const,
-                      title: 'Cloud API',
-                      endpoint: profile.settings.freeLlmEndpoint || '',
-                      model: profile.settings.freeLlmModel || 'auto',
-                      hasKey: Boolean(profile.settings.freeLlmApiKey?.trim()),
-                    },
-                  ]
-                    .filter((item) => item.hasKey || (item.slot === 'ollama' && profile.settings.activeAiProvider === 'ollama'))
-                    .map((item) => {
-                      const isActive = profile.settings.activeAiProvider === item.slot;
+              {/* Saved AI Keys directly inside Section 1 */}
+              <div className="pt-2 border-t border-white/10 space-y-2">
+                {apiKeyPool.length === 0 ? (
+                  <div className="p-3 rounded-xl border border-dashed border-black/10 dark:border-white/10 text-xs text-slate-400">
+                    No AI API keys added yet. Paste any key above (Gemini, FreeLLMAPI, Groq, OpenRouter, OpenAI, or Local Ollama/LM Studio).
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {apiKeyPool.map((item) => {
+                      const isActive = activeApiKeyId === item.id;
+                      const isRevealed = Boolean(revealedKeyIds[item.id]);
+                      const tState = keyTestStates[item.id];
                       return (
                         <div
-                          key={item.slot}
-                          className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs ${
-                            isActive
-                              ? 'border-emerald-500/40 bg-emerald-500/10'
-                              : 'border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-[#090B0F]'
+                          key={item.id}
+                          className={`p-3 rounded-xl border space-y-2 text-xs transition-colors ${
+                            isActive && item.enabled
+                              ? 'border-emerald-500/45 bg-emerald-500/10'
+                              : !item.enabled
+                                ? 'border-black/10 dark:border-white/10 bg-black/[0.01] dark:bg-[#090B0F]/50 opacity-65'
+                                : 'border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-[#090B0F]'
                           }`}
                         >
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="font-semibold text-slate-200 flex items-center gap-2">
-                              <span>{item.title}</span>
-                              {isActive && <span className="text-[11px] text-emerald-400 font-medium">· Active</span>}
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1 flex-1">
+                              <div className="font-semibold text-slate-200 flex items-center gap-2 flex-wrap">
+                                <span>{item.label}</span>
+                                {item.isLocal && (
+                                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                                    LOCAL
+                                  </span>
+                                )}
+                                {isActive && item.enabled && (
+                                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                                    ACTIVE
+                                  </span>
+                                )}
+                                {!item.enabled && (
+                                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-500/20 text-slate-300 border border-slate-500/30">
+                                    PAUSED
+                                  </span>
+                                )}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-400 truncate">
+                                {item.baseUrl} · {item.model || 'auto'}
+                              </div>
+                              <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-300">
+                                <span className="break-all">
+                                  {isRevealed ? item.apiKey || 'No key (Local)' : maskApiKey(item.apiKey)}
+                                </span>
+                                {item.apiKey && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setRevealedKeyIds((prev) => ({
+                                        ...prev,
+                                        [item.id]: !prev[item.id],
+                                      }))
+                                    }
+                                    aria-label={isRevealed ? 'Hide key' : 'Show full key'}
+                                    className="text-slate-400 hover:text-slate-200 p-0.5 shrink-0"
+                                  >
+                                    {isRevealed ? (
+                                      <EyeOff className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <Eye className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                            <div className="font-mono text-[11px] text-slate-400 truncate">
-                              {item.endpoint} · {item.model}
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleActivatePoolKey(item)}
+                                className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium ${
+                                  isActive && item.enabled
+                                    ? 'border-emerald-500/50 text-emerald-300'
+                                    : 'border-black/10 dark:border-white/10 text-slate-300 hover:border-sky-500/50'
+                                }`}
+                              >
+                                {isActive && item.enabled ? 'Using' : 'Use'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePoolKey(item)}
+                                className={`px-2 py-1 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 ${
+                                  item.enabled
+                                    ? 'border-sky-500/40 text-sky-300 hover:bg-sky-500/10'
+                                    : 'border-white/10 text-slate-400 hover:text-slate-200'
+                                }`}
+                                title="Include or pause this key in auto-switching"
+                              >
+                                <Power className="w-3 h-3" />
+                                <span>{item.enabled ? 'ON' : 'OFF'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleTestPoolKey(item)}
+                                disabled={tState?.status === 'testing'}
+                                className="px-2.5 py-1 rounded-lg border border-black/10 dark:border-white/10 text-[11px] text-slate-300 hover:border-sky-500/50 inline-flex items-center gap-1 disabled:opacity-60"
+                              >
+                                {tState?.status === 'testing' && (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                )}
+                                <span>Test</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePoolKey(item)}
+                                aria-label="Delete API key"
+                                className="p-1.5 rounded-lg border border-black/10 dark:border-white/10 text-rose-400 hover:border-rose-500/40 hover:bg-rose-500/10"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           </div>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (item.slot === 'ollama' && item.hasKey) {
-                                  const isDefaultLocal = /^https?:\/\/localhost:11434\/?$/i.test(
-                                    (profile.settings.ollamaEndpoint || '').trim()
-                                  );
-                                  const staleModel = ['llama3', 'llama3.1', 'llama3.2', 'gpt-oss:20b', 'gpt-oss:120b', 'auto', ''].includes(
-                                    (profile.settings.ollamaModel || '').trim().toLowerCase()
-                                  );
-                                  updateSettings({
-                                    activeAiProvider: 'ollama',
-                                    ...(isDefaultLocal ? { ollamaEndpoint: 'https://ollama.com' } : {}),
-                                    ...(isDefaultLocal && staleModel ? { ollamaModel: 'gemma4:31b' } : {}),
-                                  });
-                                } else {
-                                  updateSettings({ activeAiProvider: item.slot });
-                                }
-                              }}
-                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium ${
-                                isActive
-                                  ? 'border-emerald-500/50 text-emerald-300'
-                                  : 'border-black/10 dark:border-white/10 text-slate-300 hover:border-sky-500/50'
+
+                          {tState && tState.status !== 'testing' && (
+                            <div
+                              className={`text-[11px] px-2 py-1 rounded border flex items-center justify-between gap-2 ${
+                                tState.status === 'success'
+                                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                                  : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
                               }`}
                             >
-                              {isActive ? 'Using' : 'Use'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDisconnectSlot(item.slot)}
-                              className="px-2.5 py-1 rounded-lg border border-black/10 dark:border-white/10 text-[11px] text-rose-400 hover:border-rose-500/40"
-                            >
-                              Remove
-                            </button>
-                          </div>
+                              <span className="truncate">{tState.message}</span>
+                              {tState.latencyMs !== undefined && (
+                                <span className="font-mono text-[10px] shrink-0">
+                                  {tState.latencyMs}ms
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
+                  </div>
+                )}
+
+                {serverHealth?.geminiConfigured && (
+                  <div className="flex items-center justify-between pt-1 text-[11px] text-slate-400">
+                    <span>Built-in Server Gemini backup is ready automatically if all saved keys fail.</span>
+                    <button
+                      type="button"
+                      onClick={() => void runProviderTest('gemini')}
+                      disabled={testStates.gemini?.status === 'testing'}
+                      className="text-sky-400 hover:text-sky-300 underline underline-offset-2 ml-2 whitespace-nowrap"
+                    >
+                      {testStates.gemini?.status === 'testing' ? 'Checking...' : 'Check'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* SECTION 2: Voice API Keys (ElevenLabs Multi-Key Pool with Silent Auto-Switch) */}
+            <div className="p-5 rounded-2xl border border-emerald-500/30 bg-emerald-500/[0.03] dark:bg-[#071014] space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-semibold text-slate-100">
+                    2. Voice API Keys (ElevenLabs)
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Add one or multiple ElevenLabs voice keys. If one fails or hits quota, Zara silently switches to the next voice key or built-in voice with zero errors.
+                  </p>
+                </div>
+                <div className="text-[11px] font-medium text-emerald-400 whitespace-nowrap">
+                  {voiceApiKeyPool.filter((k) => k.enabled).length} active / {voiceApiKeyPool.length} saved
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  value={newVoiceLabel}
+                  onChange={(e) => setNewVoiceLabel(e.target.value)}
+                  placeholder="Label (optional)"
+                  className="px-3 py-2.5 rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] text-xs"
+                />
+                <div className="relative sm:col-span-2 flex gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      type={showElevenLabsKey ? 'text' : 'password'}
+                      value={elevenLabsApiKeyInput}
+                      onChange={(e) => setElevenLabsApiKeyInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleAddVoiceKey();
+                      }}
+                      placeholder="sk_... (Paste ElevenLabs Voice API key)"
+                      className="w-full pl-3 pr-9 py-2.5 rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowElevenLabsKey((v) => !v)}
+                      aria-label={showElevenLabsKey ? 'Hide Voice key' : 'Show Voice key'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5"
+                    >
+                      {showElevenLabsKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleAddVoiceKey()}
+                    disabled={voiceAddState.status === 'adding'}
+                    className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
+                  >
+                    {voiceAddState.status === 'adding' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" />
+                    )}
+                    <span>Add Voice Key</span>
+                  </button>
+                </div>
+              </div>
+
+              {voiceAddState.status !== 'idle' && (
+                <div
+                  className={`text-xs px-3 py-2 rounded-lg border ${
+                    voiceAddState.status === 'success'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                      : voiceAddState.status === 'warning'
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                        : voiceAddState.status === 'error'
+                          ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                          : 'border-sky-500/30 bg-sky-500/10 text-sky-300'
+                  }`}
+                >
+                  {voiceAddState.message}
                 </div>
               )}
-            </div>
 
-            {/* Dedicated Image & Video Media APIs */}
-            <div className="p-4 rounded-xl border border-sky-500/20 bg-slate-50/70 dark:bg-[#070C18] space-y-4">
-              <div>
-                <div className="text-xs font-semibold text-slate-200">
-                  Image & Video Generation APIs (FreeLLMAPI · OmniRoute · Fal · Replicate · Luma · Runway · HuggingFace)
-                </div>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Leave on Auto to inherit your connected FreeLLMAPI / OmniRoute / Local Ollama key, or paste a dedicated Image or Video provider key for Image & Video Studio.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {/* Image API */}
-                <div className="p-3 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] space-y-2">
-                  <div className="text-[11px] font-semibold uppercase tracking-wide text-sky-400">
-                    Image Generation API
+              {/* Saved Voice Keys directly inside Section 2 */}
+              <div className="pt-2 border-t border-white/10 space-y-2">
+                {voiceApiKeyPool.length === 0 ? (
+                  <div className="p-3 rounded-xl border border-dashed border-black/10 dark:border-white/10 text-xs text-slate-400">
+                    No ElevenLabs Voice API key added yet. Built-in neural voice stays active automatically until you add one.
                   </div>
-                  <select
-                    value={profile.settings.imageApiProvider || 'auto'}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const presetEndpoints: Record<string, { endpoint: string; model: string }> = {
-                        auto: { endpoint: '', model: '' },
-                        fal: { endpoint: 'https://fal.run/fal-ai/flux/schnell', model: 'fal-ai/flux/schnell' },
-                        huggingface: { endpoint: 'https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell', model: 'black-forest-labs/FLUX.1-schnell' },
-                        openai: { endpoint: 'https://api.openai.com/v1', model: 'gpt-image-1' },
-                        freellm: { endpoint: profile.settings.freeLlmEndpoint || '', model: profile.settings.imageApiModel || 'flux' },
-                        omniroute: { endpoint: profile.settings.omniRouteEndpoint || '', model: profile.settings.imageApiModel || 'flux' },
-                        ollama: { endpoint: profile.settings.ollamaEndpoint || 'http://localhost:11434', model: 'x/z-image-turbo' },
-                        custom: { endpoint: profile.settings.imageApiEndpoint || '', model: profile.settings.imageApiModel || '' },
-                      };
-                      const preset = presetEndpoints[val] || presetEndpoints.auto;
-                      updateSettings({
-                        imageApiProvider: val,
-                        ...(preset.endpoint ? { imageApiEndpoint: preset.endpoint } : {}),
-                        ...(preset.model ? { imageApiModel: preset.model } : {}),
-                      });
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-xs"
-                  >
-                    <option value="auto">Auto (Use Connected FreeLLMAPI / OmniRoute / Ollama)</option>
-                    <option value="fal">Fal.ai (FLUX Schnell / Dev / Pro)</option>
-                    <option value="huggingface">HuggingFace Inference (FLUX.1 / SDXL)</option>
-                    <option value="openai">OpenAI / Compatible (/images/generations)</option>
-                    <option value="freellm">FreeLLMAPI Image Route</option>
-                    <option value="omniroute">OmniRoute / OpenRouter Image Route</option>
-                    <option value="ollama">Local Ollama Diffusion (x/z-image-turbo)</option>
-                    <option value="custom">Custom Image Endpoint</option>
-                  </select>
-                  <input
-                    type="password"
-                    value={profile.settings.imageApiKey || ''}
-                    onChange={(e) => updateSettings({ imageApiKey: e.target.value })}
-                    placeholder="Image API Key (optional if Auto / FreeLLMAPI)"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-xs font-mono"
-                  />
-                  <input
-                    type="text"
-                    value={profile.settings.imageApiEndpoint || ''}
-                    onChange={(e) => updateSettings({ imageApiEndpoint: e.target.value })}
-                    placeholder="Endpoint URL (optional for Auto)"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-[11px] font-mono"
-                  />
-                  <input
-                    type="text"
-                    value={profile.settings.imageApiModel || ''}
-                    onChange={(e) => updateSettings({ imageApiModel: e.target.value })}
-                    placeholder="Model ID (e.g. fal-ai/flux/schnell, x/z-image-turbo)"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-[11px] font-mono"
-                  />
-                </div>
+                ) : (
+                  <div className="space-y-2">
+                    {voiceApiKeyPool.map((item) => {
+                      const isRevealed = Boolean(revealedVoiceKeyIds[item.id]);
+                      const tState = voiceKeyTestStates[item.id];
+                      return (
+                        <div
+                          key={item.id}
+                          className={`p-3 rounded-xl border space-y-2 text-xs transition-colors ${
+                            item.enabled
+                              ? 'border-emerald-500/35 bg-emerald-500/10'
+                              : 'border-black/10 dark:border-white/10 bg-black/[0.01] dark:bg-[#090B0F]/50 opacity-65'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0 space-y-0.5 flex-1">
+                              <div className="font-semibold text-slate-200 flex items-center gap-2 flex-wrap">
+                                <span>{item.label}</span>
+                                <span
+                                  className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${
+                                    item.enabled
+                                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                                      : 'bg-slate-500/20 text-slate-300 border-slate-500/30'
+                                  }`}
+                                >
+                                  {item.enabled ? 'ACTIVE' : 'PAUSED'}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-300">
+                                <span className="break-all">
+                                  {isRevealed ? item.apiKey : maskApiKey(item.apiKey)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRevealedVoiceKeyIds((prev) => ({
+                                      ...prev,
+                                      [item.id]: !prev[item.id],
+                                    }))
+                                  }
+                                  aria-label={isRevealed ? 'Hide voice key' : 'Show full voice key'}
+                                  className="text-slate-400 hover:text-slate-200 p-0.5 shrink-0"
+                                >
+                                  {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                </button>
+                              </div>
+                            </div>
 
-                {/* Video API */}
-                <div className="p-3 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-[#090B0F] space-y-2">
-                  <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-400">
-                    Video Generation API
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleVoiceKey(item)}
+                                className={`px-2 py-1 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 ${
+                                  item.enabled
+                                    ? 'border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10'
+                                    : 'border-white/10 text-slate-400 hover:text-slate-200'
+                                }`}
+                              >
+                                <Power className="w-3 h-3" />
+                                <span>{item.enabled ? 'ON' : 'OFF'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleTestVoiceKey(item)}
+                                disabled={tState?.status === 'testing'}
+                                className="px-2.5 py-1 rounded-lg border border-black/10 dark:border-white/10 text-[11px] text-slate-300 hover:border-emerald-500/50 inline-flex items-center gap-1 disabled:opacity-60"
+                              >
+                                {tState?.status === 'testing' && <Loader2 className="w-3 h-3 animate-spin" />}
+                                <span>Test</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteVoiceKey(item)}
+                                aria-label="Delete voice key"
+                                className="p-1.5 rounded-lg border border-black/10 dark:border-white/10 text-rose-400 hover:border-rose-500/40 hover:bg-rose-500/10"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {tState && tState.status !== 'testing' && (
+                            <div
+                              className={`text-[11px] px-2 py-1 rounded border flex items-center justify-between gap-2 ${
+                                tState.status === 'success'
+                                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                                  : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                              }`}
+                            >
+                              <span className="truncate">{tState.message}</span>
+                              {tState.latencyMs !== undefined && (
+                                <span className="font-mono text-[10px] shrink-0">
+                                  {tState.latencyMs}ms
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
-                  <select
-                    value={profile.settings.videoApiProvider || 'auto'}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const presetEndpoints: Record<string, { endpoint: string; model: string }> = {
-                        auto: { endpoint: '', model: '' },
-                        fal: { endpoint: 'https://queue.fal.run/fal-ai/luma-dream-machine', model: 'fal-ai/luma-dream-machine' },
-                        replicate: { endpoint: 'https://api.replicate.com/v1/predictions', model: 'minimax/video-01' },
-                        luma: { endpoint: 'https://api.lumalabs.ai/dream-machine/v1/generations', model: 'ray-2' },
-                        runway: { endpoint: 'https://api.dev.runwayml.com/v1/text_to_video', model: 'gen4_turbo' },
-                        freellm: { endpoint: profile.settings.freeLlmEndpoint || '', model: profile.settings.videoApiModel || 'sora-2' },
-                        omniroute: { endpoint: profile.settings.omniRouteEndpoint || '', model: profile.settings.videoApiModel || 'sora-2' },
-                        custom: { endpoint: profile.settings.videoApiEndpoint || '', model: profile.settings.videoApiModel || '' },
-                      };
-                      const preset = presetEndpoints[val] || presetEndpoints.auto;
-                      updateSettings({
-                        videoApiProvider: val,
-                        ...(preset.endpoint ? { videoApiEndpoint: preset.endpoint } : {}),
-                        ...(preset.model ? { videoApiModel: preset.model } : {}),
-                      });
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-xs"
-                  >
-                    <option value="auto">Auto (Inherit FreeLLMAPI / OmniRoute Endpoint)</option>
-                    <option value="fal">Fal.ai Video (Luma / Kling / Wan / Minimax)</option>
-                    <option value="replicate">Replicate Video (Minimax / Hunyuan / Wan)</option>
-                    <option value="luma">Luma Dream Machine (Ray 2)</option>
-                    <option value="runway">Runway ML (Gen-4 Turbo)</option>
-                    <option value="freellm">FreeLLMAPI Video Route</option>
-                    <option value="omniroute">OmniRoute Video Route</option>
-                    <option value="custom">Custom OpenAI-Compatible Video Endpoint</option>
-                  </select>
-                  <input
-                    type="password"
-                    value={profile.settings.videoApiKey || ''}
-                    onChange={(e) => updateSettings({ videoApiKey: e.target.value })}
-                    placeholder="Video API Key (Fal / Replicate / Luma / Runway)"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-xs font-mono"
-                  />
-                  <input
-                    type="text"
-                    value={profile.settings.videoApiEndpoint || ''}
-                    onChange={(e) => updateSettings({ videoApiEndpoint: e.target.value })}
-                    placeholder="Endpoint URL (optional for preset providers)"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-[11px] font-mono"
-                  />
-                  <input
-                    type="text"
-                    value={profile.settings.videoApiModel || ''}
-                    onChange={(e) => updateSettings({ videoApiModel: e.target.value })}
-                    placeholder="Model ID (e.g. minimax/video-01, gen4_turbo)"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-[11px] font-mono"
-                  />
-                </div>
+                )}
               </div>
             </div>
-
-            {/* Auto-Failover Toggle */}
-            <label className="flex items-center justify-between p-3.5 rounded-xl border border-black/10 dark:border-white/10 cursor-pointer bg-slate-50/50 dark:bg-[#070C18]">
-              <div>
-                <div className="text-xs font-semibold text-slate-200">Automatic Quota Failover</div>
-                <div className="text-[11px] text-slate-400">
-                  If Gemini hits a 429 quota limit, automatically switch to your connected API key.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={profile.settings.autoFailover ?? true}
-                onChange={(e) => updateSettings({ autoFailover: e.target.checked })}
-              />
-            </label>
           </div>
         )}
 

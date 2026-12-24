@@ -78,6 +78,9 @@ export interface UserSettings {
   freeLlmModel?: string;
   activeAiProvider?: 'gemini' | 'ollama' | 'omniroute' | 'freellm';
   autoFailover?: boolean;
+  geminiApiKey?: string;
+  activeApiKeyId?: string;
+  aiApiKeys?: SavedAiApiKey[];
   imageApiProvider?: string;
   imageApiEndpoint?: string;
   imageApiKey?: string;
@@ -86,6 +89,30 @@ export interface UserSettings {
   videoApiEndpoint?: string;
   videoApiKey?: string;
   videoApiModel?: string;
+  voiceApiKeys?: SavedVoiceApiKey[];
+}
+
+export type ApiKeySlot = 'gemini' | 'ollama' | 'omniroute' | 'freellm';
+
+export interface SavedAiApiKey {
+  id: string;
+  label: string;
+  providerId: string;
+  slot: ApiKeySlot;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  enabled: boolean;
+  isLocal?: boolean;
+  addedAtMs: number;
+}
+
+export interface SavedVoiceApiKey {
+  id: string;
+  label: string;
+  apiKey: string;
+  enabled: boolean;
+  addedAtMs: number;
 }
 
 export type PersonRole = 'commander' | 'family' | 'friend' | 'colleague' | 'guest';

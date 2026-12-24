@@ -1,10 +1,16 @@
 import { GoogleGenAI } from '@google/genai';
 
-function ensureApiKey(): string {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key || key === 'MY_GEMINI_API_KEY') {
+function cleanKey(val?: string): string {
+  const raw = (val || '').trim();
+  if (!raw || raw === 'MY_GEMINI_API_KEY') return '';
+  return raw;
+}
+
+function ensureApiKey(overrideKey?: string): string {
+  const key = cleanKey(overrideKey) || cleanKey(process.env.GEMINI_API_KEY);
+  if (!key) {
     throw new Error(
-      'GEMINI_API_KEY is not configured in environment secrets. Set GEMINI_API_KEY in Settings > Secrets.'
+      'No Gemini API key configured. Open Settings → AI Engine and add a Gemini key (or any local/public AI key).'
     );
   }
   return key;
@@ -14,7 +20,14 @@ let _ai: GoogleGenAI | null = null;
 let _audioAi: GoogleGenAI | null = null;
 let _liveAi: GoogleGenAI | null = null;
 
-export function getAiClient(): GoogleGenAI {
+export function getAiClient(overrideKey?: string): GoogleGenAI {
+  const custom = cleanKey(overrideKey);
+  if (custom) {
+    return new GoogleGenAI({
+      apiKey: custom,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
   const apiKey = ensureApiKey();
   if (!_ai) {
     _ai = new GoogleGenAI({
@@ -25,7 +38,15 @@ export function getAiClient(): GoogleGenAI {
   return _ai;
 }
 
-export function getAudioAiClient(): GoogleGenAI {
+export function getAudioAiClient(overrideKey?: string): GoogleGenAI {
+  const custom = cleanKey(overrideKey);
+  if (custom) {
+    return new GoogleGenAI({
+      apiKey: custom,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
   const apiKey = ensureApiKey();
   if (!_audioAi) {
     _audioAi = new GoogleGenAI({
@@ -37,7 +58,15 @@ export function getAudioAiClient(): GoogleGenAI {
   return _audioAi;
 }
 
-export function getLiveAiClient(): GoogleGenAI {
+export function getLiveAiClient(overrideKey?: string): GoogleGenAI {
+  const custom = cleanKey(overrideKey);
+  if (custom) {
+    return new GoogleGenAI({
+      apiKey: custom,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
   const apiKey = ensureApiKey();
   if (!_liveAi) {
     _liveAi = new GoogleGenAI({
@@ -49,7 +78,7 @@ export function getLiveAiClient(): GoogleGenAI {
   return _liveAi;
 }
 
-export function hasConfiguredGeminiKey(): boolean {
-  const key = process.env.GEMINI_API_KEY;
-  return Boolean(key && key !== 'MY_GEMINI_API_KEY' && key.trim().length > 10);
+export function hasConfiguredGeminiKey(overrideKey?: string): boolean {
+  const key = cleanKey(overrideKey) || cleanKey(process.env.GEMINI_API_KEY);
+  return Boolean(key && key.length > 10);
 }

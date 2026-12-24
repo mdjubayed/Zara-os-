@@ -43,6 +43,19 @@ export interface ClientChatRequest {
   freeLlmModel?: string;
   activeAiProvider?: 'gemini' | 'ollama' | 'omniroute' | 'freellm';
   autoFailover?: boolean;
+  geminiApiKey?: string;
+  activeApiKeyId?: string;
+  aiApiKeys?: Array<{
+    id: string;
+    label: string;
+    providerId: string;
+    slot: 'gemini' | 'ollama' | 'omniroute' | 'freellm';
+    apiKey: string;
+    baseUrl: string;
+    model: string;
+    enabled: boolean;
+    isLocal?: boolean;
+  }>;
   imageApiProvider?: string;
   imageApiEndpoint?: string;
   imageApiKey?: string;
@@ -86,9 +99,9 @@ function normalizeOllamaEndpoint(rawEndpoint?: string, hasApiKey?: boolean): {
     raw = `${localLike ? 'http' : 'https'}://${raw}`;
   }
   let isLocalhost = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(raw);
-  // If an Ollama API key is saved while endpoint is still the untouched localhost default,
-  // route server-side requests to Ollama Cloud (since the cloud server cannot reach user PC localhost).
-  if (hasApiKey && isLocalhost && /^https?:\/\/localhost:11434$/i.test(raw)) {
+  // Only default to Ollama Cloud when the user did NOT explicitly pass a localhost endpoint
+  const explicitlyLocal = Boolean((rawEndpoint ?? '').trim()) && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test((rawEndpoint ?? '').trim());
+  if (hasApiKey && isLocalhost && !explicitlyLocal && /^https?:\/\/localhost:11434$/i.test(raw)) {
     raw = 'https://ollama.com';
     isLocalhost = false;
   }
@@ -106,6 +119,12 @@ function normalizeOpenAiBase(rawEndpoint: string | undefined, fallback: string):
     base = `${localLike ? 'http' : 'https'}://${base}`;
   }
   return base;
+}
+
+function isLocalEndpointUrlServer(url?: string): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?(\/|$)/i.test(
+    (url || '').trim()
+  );
 }
 
 function pickDefaultOpenAiModel(base: string, fallback: string): string {
@@ -201,8 +220,13 @@ function rankCandidateModels(discovered: string[], preferred: string[]): string[
 
 async function discoverOpenAiModels(base: string, headers: Record<string, string>): Promise<string[]> {
   try {
+    const cleanHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === 'authorization' && (!v || /^Bearer\s*$/i.test(v.trim()))) continue;
+      if (v) cleanHeaders[k] = v;
+    }
     const r = await fetch(`${base}/models`, {
-      headers,
+      headers: cleanHeaders,
       signal: AbortSignal.timeout(6000),
     });
     if (!r.ok) return [];
@@ -248,6 +272,13 @@ async function probeBuiltInProvider(params: {
       ? normalizeOllamaEndpoint(rawBase, Boolean(key)).base
       : normalizeOpenAiBase(rawBase, rawBase);
 
+  const isLocalTarget =
+    provider.id === 'ollama_local' ||
+    provider.id === 'lm_studio' ||
+    provider.id === 'jan_local' ||
+    provider.id === 'local_openai' ||
+    /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?(\/|$)/i.test(base);
+
   const headers: Record<string, string> = {};
   if (key) headers['Authorization'] = `Bearer ${key}`;
   if (base.includes('openrouter.ai')) {
@@ -283,7 +314,7 @@ async function probeBuiltInProvider(params: {
 
   const candidates = rankCandidateModels(discovered, provider.preferredModels).slice(0, 5);
   if (candidates.length === 0) {
-    candidates.push(isOllamaCloud ? 'gemma4:31b' : 'gpt-4o-mini');
+    candidates.push(isOllamaCloud ? 'gemma4:31b' : isLocalTarget ? (discovered[0] || 'local-model') : 'gpt-4o-mini');
   }
   const suggestedModel = candidates[0];
 
@@ -418,14 +449,15 @@ async function probeBuiltInProvider(params: {
 }
 
 async function callFreeLlmChat(body: ClientChatRequest, systemInstruction: string, promptText: string): Promise<string> {
-  const apiKey = body.freeLlmApiKey?.trim();
-  if (!apiKey) throw new Error('Free LLM API key is empty.');
+  const apiKey = body.freeLlmApiKey?.trim() || '';
   const base = normalizeOpenAiBase(body.freeLlmEndpoint, 'https://api.groq.com/openai/v1');
+  const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?(\/|$)/i.test(base);
+  if (!apiKey && !isLocal) throw new Error('API key is empty.');
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'Authorization': `Bearer ${apiKey}`,
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
   };
-  let model = body.freeLlmModel?.trim() || pickDefaultOpenAiModel(base, 'llama-3.3-70b-versatile');
+  let model = body.freeLlmModel?.trim() || (isLocal ? 'local-model' : pickDefaultOpenAiModel(base, 'llama-3.3-70b-versatile'));
 
   const sendReq = async (m: string) =>
     fetch(`${base}/chat/completions`, {
@@ -444,7 +476,7 @@ async function callFreeLlmChat(body: ClientChatRequest, systemInstruction: strin
 
   let r = await sendReq(model);
   if (!r.ok && (r.status === 404 || r.status === 400)) {
-    const discovered = await discoverOpenAiModels(base, { Authorization: `Bearer ${apiKey}` });
+    const discovered = await discoverOpenAiModels(base, apiKey ? { Authorization: `Bearer ${apiKey}` } : {});
     const fallbackModel = rankCandidateModels(discovered, []).find((m) => m !== model);
     if (fallbackModel) {
       model = fallbackModel;
@@ -454,11 +486,12 @@ async function callFreeLlmChat(body: ClientChatRequest, systemInstruction: strin
 
   if (!r.ok) {
     const errText = await r.text().catch(() => '');
-    throw new Error(`Free LLM error (${r.status}) [${base} · ${model}]: ${errText.replace(/\s+/g, ' ').trim().slice(0, 220) || r.statusText}`);
+    throw new Error(`Provider error (${r.status}) [${base} · ${model}]: ${errText.replace(/\s+/g, ' ').trim().slice(0, 220) || r.statusText}`);
   }
   const data = (await r.json()) as { choices?: Array<{ message?: { content?: string } }> };
-  const reply = data.choices?.[0]?.message?.content;
-  if (!reply) throw new Error(`Free LLM (${model}) returned an empty reply.`);
+  const rawReply = data.choices?.[0]?.message?.content || '';
+  const reply = rawReply.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || rawReply.trim();
+  if (!reply) throw new Error(`Provider (${model}) returned an empty reply.`);
   return reply;
 }
 
@@ -466,30 +499,43 @@ async function callOmniRouteChat(body: ClientChatRequest, systemInstruction: str
   const apiKey = body.omniRouteApiKey?.trim();
   if (!apiKey) throw new Error('OmniRoute / OpenRouter API key is empty.');
   const base = normalizeOpenAiBase(body.omniRouteEndpoint, 'https://openrouter.ai/api/v1');
-  const model = body.omniRouteModel?.trim() || pickDefaultOpenAiModel(base, 'deepseek/deepseek-chat');
-  const r = await fetch(`${base}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${apiKey}`,
-      'HTTP-Referer': 'https://getmaya.online',
-      'X-Title': 'Zara OS',
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: 'system', content: systemInstruction },
-        { role: 'user', content: promptText },
-      ],
-    }),
-    signal: AbortSignal.timeout(25000),
-  });
+  let model = body.omniRouteModel?.trim() || pickDefaultOpenAiModel(base, 'deepseek/deepseek-chat');
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${apiKey}`,
+    'HTTP-Referer': 'https://getmaya.online',
+    'X-Title': 'Zara OS',
+  };
+  const sendReq = async (m: string) =>
+    fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: m,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: promptText },
+        ],
+      }),
+      signal: AbortSignal.timeout(25000),
+    });
+
+  let r = await sendReq(model);
+  if (!r.ok && (r.status === 404 || r.status === 400)) {
+    const discovered = await discoverOpenAiModels(base, { Authorization: `Bearer ${apiKey}` });
+    const fallbackModel = rankCandidateModels(discovered, []).find((m) => m !== model);
+    if (fallbackModel) {
+      model = fallbackModel;
+      r = await sendReq(model);
+    }
+  }
   if (!r.ok) {
     const errText = await r.text().catch(() => '');
     throw new Error(`OmniRoute error (${r.status}) [${base} · ${model}]: ${errText.replace(/\s+/g, ' ').trim().slice(0, 220) || r.statusText}`);
   }
   const data = (await r.json()) as { choices?: Array<{ message?: { content?: string } }> };
-  const reply = data.choices?.[0]?.message?.content;
+  const rawReply = data.choices?.[0]?.message?.content || '';
+  const reply = rawReply.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || rawReply.trim();
   if (!reply) throw new Error(`OmniRoute (${model}) returned an empty reply.`);
   return reply;
 }
@@ -535,28 +581,41 @@ async function resolveOllamaModelCandidates(
   isCloud: boolean
 ): Promise<string[]> {
   const reqModel = (requestedModel ?? '').trim();
-  const isStaleCloud = isCloud && (!reqModel || OLLAMA_STALE_CLOUD_MODELS.has(reqModel.toLowerCase()));
+  const isAutoOrEmpty = !reqModel || reqModel.toLowerCase() === 'auto';
+  const isStaleCloud = isCloud && (isAutoOrEmpty || OLLAMA_STALE_CLOUD_MODELS.has(reqModel.toLowerCase()));
   const out: string[] = [];
-  if (reqModel && !isStaleCloud) out.push(reqModel);
+  if (reqModel && !isAutoOrEmpty && !isStaleCloud) out.push(reqModel);
 
-  if (isCloud || isStaleCloud || !reqModel) {
-    const live = await getLiveOllamaModels(base, headers);
-    const ranked = rankCandidateModels(live, [
-      'gemma4:31b',
-      'glm-5.3-flash',
-      'minimax-m3.1-flash',
-      'deepseek-v4.1-flash:1017',
-      'kimi-k2.6',
-      'nemotron-3-super',
-      'glm-5.3',
-    ]);
+  // Always check live models from /api/tags (local & cloud) so wrong/default model names never break Ollama
+  const live = await getLiveOllamaModels(base, headers);
+  if (live.length > 0) {
+    const ranked = rankCandidateModels(
+      live,
+      isCloud
+        ? [
+            'gemma4:31b',
+            'glm-5.3-flash',
+            'minimax-m3.1-flash',
+            'deepseek-v4.1-flash:1017',
+            'kimi-k2.6',
+            'nemotron-3-super',
+            'glm-5.3',
+          ]
+        : ['llama3.2', 'llama3.1', 'llama3', 'qwen2.5', 'gemma3', 'gemma2', 'mistral', 'deepseek-r1']
+    );
     for (const m of ranked) {
       if (!out.includes(m)) out.push(m);
     }
+    // If local requested model isn't installed in live tags, move installed models ahead of it
+    if (!isCloud && reqModel && !live.some((l) => l.toLowerCase() === reqModel.toLowerCase())) {
+      const filtered = out.filter((m) => m.toLowerCase() !== reqModel.toLowerCase());
+      out.length = 0;
+      out.push(...filtered);
+    }
   }
-  if (reqModel && !out.includes(reqModel)) out.push(reqModel);
+  if (reqModel && !isAutoOrEmpty && !out.includes(reqModel)) out.push(reqModel);
   if (out.length === 0) out.push(isCloud ? 'gemma4:31b' : 'llama3');
-  return out.slice(0, 4);
+  return out.slice(0, 5);
 }
 
 async function callOllamaChat(body: ClientChatRequest, systemInstruction: string, promptText: string): Promise<{ reply: string; label: string; modelUsed?: string }> {
@@ -568,9 +627,12 @@ async function callOllamaChat(body: ClientChatRequest, systemInstruction: string
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
   const label = isCloud ? 'Ollama Cloud' : 'Local Ollama';
+  const reqTimeoutMs = isCloud ? 25000 : 45000;
   const modelCandidates = await resolveOllamaModelCandidates(base, headers, body.ollamaModel, isCloud);
   let lastErr = '';
   let lastModel = modelCandidates[0];
+  const cleanThinking = (txt: string) =>
+    (txt || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || (txt || '').trim();
 
   for (const model of modelCandidates) {
     lastModel = model;
@@ -587,11 +649,14 @@ async function callOllamaChat(body: ClientChatRequest, systemInstruction: string
           ],
           stream: false,
         }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(reqTimeoutMs),
       });
       if (chatRes.ok) {
-        const data = (await chatRes.json()) as { message?: { content?: string }; response?: string };
-        const reply = data.message?.content || data.response;
+        const data = (await chatRes.json()) as {
+          message?: { content?: string; thinking?: string };
+          response?: string;
+        };
+        const reply = cleanThinking(data.message?.content || data.response || '');
         if (reply) return { reply, label, modelUsed: model };
       } else {
         const errText = await chatRes.text().catch(() => '');
@@ -672,40 +737,396 @@ async function callOllamaChat(body: ClientChatRequest, systemInstruction: string
   throw new Error(`${label} failed [${base} · ${lastModel}]: ${lastErr || 'unreachable'}`);
 }
 
-async function tryFallbackAiChat(body: ClientChatRequest, systemInstruction: string, promptText: string): Promise<string> {
-  const errors: string[] = [];
+async function probeGeminiApiKey(apiKey: string, timeoutMs = 12000): Promise<{
+  ok: boolean;
+  providerId: string;
+  providerName: string;
+  slot: ProviderTargetSlot;
+  baseUrl: string;
+  model?: string;
+  suggestedModel?: string;
+  models?: string[];
+  latencyMs: number;
+  status?: number;
+  error?: string;
+}> {
+  const t0 = Date.now();
+  const key = cleanPastedApiKey(apiKey);
+  const baseUrl = 'https://generativelanguage.googleapis.com/v1beta';
+  const preferred = [
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-pro',
+    'gemini-1.5-flash',
+    'gemini-2.0-flash-lite',
+  ];
+  let discovered: string[] = [];
 
-  if (body.freeLlmApiKey?.trim()) {
+  try {
+    let mRes = await fetch(`${baseUrl}/models?key=${encodeURIComponent(key)}`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!mRes.ok && (mRes.status === 400 || mRes.status === 401 || mRes.status === 403)) {
+      mRes = await fetch(`${baseUrl}/models`, {
+        headers: { 'x-goog-api-key': key },
+        signal: AbortSignal.timeout(8000),
+      });
+    }
+    if (mRes.ok) {
+      const mJson = (await mRes.json().catch(() => ({}))) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      };
+      discovered = (mJson.models ?? [])
+        .filter((m) => !m.supportedGenerationMethods || m.supportedGenerationMethods.includes('generateContent'))
+        .map((m) => (m.name || '').replace(/^models\//, ''))
+        .filter((name) => name.startsWith('gemini-') && !/embedding|imagen|veo|tts|aqa|bison/i.test(name));
+    } else if (mRes.status === 400 || mRes.status === 401 || mRes.status === 403) {
+      const errTxt = await mRes.text().catch(() => '');
+      return {
+        ok: false,
+        providerId: 'gemini',
+        providerName: 'Google Gemini (AI Studio)',
+        slot: 'gemini',
+        baseUrl,
+        latencyMs: Date.now() - t0,
+        status: mRes.status,
+        error: `Google Gemini rejected this key (${mRes.status}): ${errTxt.replace(/\s+/g, ' ').slice(0, 180) || mRes.statusText}`,
+      };
+    }
+  } catch {
+    // fallback to direct generateContent test
+  }
+
+  const ranked = [...new Set([...preferred.filter((p) => discovered.length === 0 || discovered.includes(p)), ...discovered])].slice(0, 5);
+  const suggestedModel = ranked[0] || 'gemini-2.5-flash';
+  let lastStatus = 502;
+  let lastErr = 'No Gemini model responded.';
+
+  for (const model of ranked.length > 0 ? ranked : ['gemini-2.5-flash']) {
     try {
-      const reply = await callFreeLlmChat(body, systemInstruction, promptText);
-      return `${reply}\n\n*(Auto-switched to Free LLM API due to Gemini quota limits)*`;
+      const gRes = await fetch(`${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+          generationConfig: { maxOutputTokens: 8 },
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (gRes.ok) {
+        return {
+          ok: true,
+          providerId: 'gemini',
+          providerName: 'Google Gemini',
+          slot: 'gemini',
+          baseUrl,
+          model,
+          suggestedModel: model,
+          models: discovered.length > 0 ? discovered : ranked,
+          latencyMs: Date.now() - t0,
+        };
+      }
+      lastStatus = gRes.status;
+      const errBody = await gRes.text().catch(() => '');
+      lastErr = errBody.replace(/\s+/g, ' ').trim().slice(0, 180) || gRes.statusText;
+      if (gRes.status === 401 || gRes.status === 403) break;
+      if (gRes.status === 429) {
+        return {
+          ok: false,
+          providerId: 'gemini',
+          providerName: 'Google Gemini',
+          slot: 'gemini',
+          baseUrl,
+          suggestedModel: model,
+          models: discovered,
+          latencyMs: Date.now() - t0,
+          status: 429,
+          error: `Key recognized, but rate/quota limited (429): ${lastErr}`,
+        };
+      }
     } catch (err) {
-      errors.push(err instanceof Error ? err.message : 'Free LLM failed');
+      lastErr = err instanceof Error ? err.message : lastErr;
     }
   }
 
-  if (body.omniRouteApiKey?.trim() && body.omniRouteEndpoint?.trim()) {
+  return {
+    ok: false,
+    providerId: 'gemini',
+    providerName: 'Google Gemini',
+    slot: 'gemini',
+    baseUrl,
+    suggestedModel,
+    models: discovered,
+    latencyMs: Date.now() - t0,
+    status: lastStatus,
+    error: `Google Gemini error (${lastStatus}): ${lastErr}`,
+  };
+}
+
+async function callGeminiRestChat(params: {
+  apiKey: string;
+  model?: string;
+  systemInstruction: string;
+  promptText: string;
+  imageBase64?: string;
+  imageMimeType?: string;
+}): Promise<{ reply: string; modelUsed: string }> {
+  const key = cleanPastedApiKey(params.apiKey);
+  if (!key) throw new Error('Gemini API key is empty.');
+  const baseUrl = 'https://generativelanguage.googleapis.com/v1beta';
+  const modelOrder = [
+    ...new Set(
+      [
+        params.model?.trim(),
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+        'gemini-2.0-flash',
+        'gemini-2.0-flash-lite',
+        'gemini-1.5-flash',
+        'gemini-2.5-pro',
+      ].filter((m): m is string => Boolean(m))
+    ),
+  ];
+
+  const parts: Array<Record<string, unknown>> = [];
+  if (params.imageBase64) {
+    parts.push({
+      inline_data: {
+        mime_type: params.imageMimeType || 'image/jpeg',
+        data: params.imageBase64,
+      },
+    });
+  }
+  parts.push({ text: params.promptText });
+
+  const reqBody = JSON.stringify({
+    ...(params.systemInstruction ? { systemInstruction: { parts: [{ text: params.systemInstruction }] } } : {}),
+    contents: [{ role: 'user', parts }],
+    generationConfig: { temperature: 0.7 },
+  });
+
+  let lastErr = 'Gemini REST failed';
+  for (const model of modelOrder) {
     try {
-      const reply = await callOmniRouteChat(body, systemInstruction, promptText);
-      return `${reply}\n\n*(Auto-switched to OmniRoute due to Gemini quota limits)*`;
+      let res = await fetch(`${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: reqBody,
+        signal: AbortSignal.timeout(22000),
+      });
+      if (!res.ok && (res.status === 400 || res.status === 401 || res.status === 403)) {
+        res = await fetch(`${baseUrl}/models/${encodeURIComponent(model)}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body: reqBody,
+          signal: AbortSignal.timeout(22000),
+        });
+      }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        lastErr = `Gemini (${res.status} · ${model}): ${errText.replace(/\s+/g, ' ').trim().slice(0, 200) || res.statusText}`;
+        if (res.status === 401 || res.status === 403) throw new Error(lastErr);
+        continue;
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const reply = (data.candidates?.[0]?.content?.parts ?? []).map((p) => p.text || '').join('').trim();
+      if (reply) return { reply, modelUsed: model };
+      lastErr = `Gemini (${model}) returned an empty response.`;
     } catch (err) {
-      errors.push(err instanceof Error ? err.message : 'OmniRoute failed');
+      if (err instanceof Error && /(401|403)/.test(err.message)) throw err;
+      lastErr = err instanceof Error ? err.message : lastErr;
+    }
+  }
+  throw new Error(lastErr);
+}
+
+interface PoolKeyCandidate {
+  id: string;
+  label: string;
+  providerId: string;
+  slot: 'gemini' | 'ollama' | 'omniroute' | 'freellm';
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  isLocal?: boolean;
+}
+
+function buildOrderedKeyPool(body: ClientChatRequest): PoolKeyCandidate[] {
+  const pool: PoolKeyCandidate[] = [];
+  const pushUnique = (entry: PoolKeyCandidate) => {
+    const dup = pool.some(
+      (x) => x.slot === entry.slot && x.apiKey === entry.apiKey && x.baseUrl.toLowerCase() === entry.baseUrl.toLowerCase()
+    );
+    if (!dup) pool.push(entry);
+  };
+
+  for (const k of body.aiApiKeys ?? []) {
+    if (k && k.enabled !== false && k.baseUrl) {
+      pushUnique({
+        id: k.id,
+        label: k.label || k.providerId || k.slot,
+        providerId: k.providerId || 'custom',
+        slot: k.slot,
+        apiKey: cleanPastedApiKey(k.apiKey),
+        baseUrl: k.baseUrl.trim(),
+        model: (k.model || '').trim(),
+        isLocal: k.isLocal,
+      });
     }
   }
 
+  // Legacy single-slot fields
+  if (cleanPastedApiKey(body.geminiApiKey)) {
+    pushUnique({
+      id: 'legacy_gemini',
+      label: 'Google Gemini',
+      providerId: 'gemini',
+      slot: 'gemini',
+      apiKey: cleanPastedApiKey(body.geminiApiKey),
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      model: 'gemini-2.5-flash',
+    });
+  }
+  if (cleanPastedApiKey(body.freeLlmApiKey)) {
+    pushUnique({
+      id: 'legacy_freellm',
+      label: 'Cloud API',
+      providerId: 'custom',
+      slot: 'freellm',
+      apiKey: cleanPastedApiKey(body.freeLlmApiKey),
+      baseUrl: body.freeLlmEndpoint || 'https://api.groq.com/openai/v1',
+      model: body.freeLlmModel || 'llama-3.3-70b-versatile',
+    });
+  }
+  if (cleanPastedApiKey(body.omniRouteApiKey)) {
+    pushUnique({
+      id: 'legacy_omniroute',
+      label: 'OpenRouter / OmniRoute',
+      providerId: 'openrouter',
+      slot: 'omniroute',
+      apiKey: cleanPastedApiKey(body.omniRouteApiKey),
+      baseUrl: body.omniRouteEndpoint || 'https://openrouter.ai/api/v1',
+      model: body.omniRouteModel || 'deepseek/deepseek-chat',
+    });
+  }
   const hasOllamaKey = Boolean(cleanPastedApiKey(body.ollamaApiKey));
   const hasNonLocalOllama = Boolean(body.ollamaEndpoint?.trim() && !/localhost|127\.0\.0\.1/i.test(body.ollamaEndpoint));
   if (hasOllamaKey || hasNonLocalOllama) {
+    pushUnique({
+      id: 'legacy_ollama',
+      label: hasNonLocalOllama || hasOllamaKey ? 'Ollama Cloud' : 'Local Ollama',
+      providerId: hasOllamaKey ? 'ollama_cloud' : 'ollama_local',
+      slot: 'ollama',
+      apiKey: cleanPastedApiKey(body.ollamaApiKey),
+      baseUrl: body.ollamaEndpoint || (hasOllamaKey ? 'https://ollama.com' : 'http://localhost:11434'),
+      model: body.ollamaModel || 'gemma4:31b',
+    });
+  }
+
+  // Sort: explicitly active key id first -> matching activeAiProvider -> vision-capable (Gemini/OpenAI/OpenRouter) when image attached
+  const activeId = body.activeApiKeyId || '';
+  const wantImage = Boolean(body.imageBase64);
+  pool.sort((a, b) => {
+    const aActive = activeId && a.id === activeId ? -100 : 0;
+    const bActive = activeId && b.id === activeId ? -100 : 0;
+    if (aActive !== bActive) return aActive - bActive;
+
+    const aProv = body.activeAiProvider && a.slot === body.activeAiProvider ? -50 : 0;
+    const bProv = body.activeAiProvider && b.slot === body.activeAiProvider ? -50 : 0;
+    if (aProv !== bProv) return aProv - bProv;
+
+    if (wantImage) {
+      const aVis = a.slot === 'gemini' || a.baseUrl.includes('openai.com') || a.baseUrl.includes('openrouter.ai') ? -20 : 0;
+      const bVis = b.slot === 'gemini' || b.baseUrl.includes('openai.com') || b.baseUrl.includes('openrouter.ai') ? -20 : 0;
+      if (aVis !== bVis) return aVis - bVis;
+    }
+    return 0;
+  });
+
+  return pool;
+}
+
+async function callSinglePoolCandidate(
+  candidate: PoolKeyCandidate,
+  body: ClientChatRequest,
+  systemInstruction: string,
+  promptText: string
+): Promise<{ reply: string; modelUsed: string; label: string }> {
+  if (candidate.slot === 'gemini') {
+    const out = await callGeminiRestChat({
+      apiKey: candidate.apiKey,
+      model: candidate.model || 'gemini-2.5-flash',
+      systemInstruction,
+      promptText,
+      imageBase64: body.imageBase64,
+      imageMimeType: body.imageMimeType,
+    });
+    return { reply: out.reply, modelUsed: out.modelUsed, label: candidate.label };
+  }
+  if (candidate.slot === 'ollama') {
+    const out = await callOllamaChat(
+      {
+        ...body,
+        activeAiProvider: 'ollama',
+        ollamaApiKey: candidate.apiKey,
+        ollamaEndpoint: candidate.baseUrl,
+        ollamaModel: candidate.model,
+      },
+      systemInstruction,
+      promptText
+    );
+    return {
+      reply: out.reply,
+      modelUsed: out.modelUsed || candidate.model || 'auto',
+      label: candidate.label || out.label,
+    };
+  }
+  if (candidate.slot === 'omniroute') {
+    const reply = await callOmniRouteChat(
+      {
+        ...body,
+        activeAiProvider: 'omniroute',
+        omniRouteApiKey: candidate.apiKey,
+        omniRouteEndpoint: candidate.baseUrl,
+        omniRouteModel: candidate.model,
+      },
+      systemInstruction,
+      promptText
+    );
+    return { reply, modelUsed: candidate.model || 'auto', label: candidate.label };
+  }
+  const reply = await callFreeLlmChat(
+    {
+      ...body,
+      activeAiProvider: 'freellm',
+      freeLlmApiKey: candidate.apiKey,
+      freeLlmEndpoint: candidate.baseUrl,
+      freeLlmModel: candidate.model,
+    },
+    systemInstruction,
+    promptText
+  );
+  return { reply, modelUsed: candidate.model || 'auto', label: candidate.label };
+}
+
+async function tryFallbackAiChat(body: ClientChatRequest, systemInstruction: string, promptText: string): Promise<string> {
+  const errors: string[] = [];
+  const pool = buildOrderedKeyPool(body);
+
+  for (const candidate of pool) {
     try {
-      const { reply, label } = await callOllamaChat(body, systemInstruction, promptText);
-      return `${reply}\n\n*(Auto-switched to ${label} due to Gemini quota limits)*`;
+      const out = await callSinglePoolCandidate(candidate, body, systemInstruction, promptText);
+      if (out.reply.trim()) return out.reply;
     } catch (err) {
-      errors.push(err instanceof Error ? err.message : 'Ollama failed');
+      errors.push(`${candidate.label}: ${err instanceof Error ? err.message : 'failed'}`);
     }
   }
 
   const detail = errors.length > 0 ? ` Details: ${errors.join(' | ')}` : '';
-  throw new Error(`Gemini API quota exceeded (429) and backup providers failed or were unconfigured.${detail}`);
+  throw new Error(`No working API key available. Add a valid AI API key in Settings → AI Engine.${detail}`);
 }
 
 export interface ActionArtifact {
@@ -825,19 +1246,21 @@ function getCustomProviderConfig(body: ClientChatRequest): {
       },
     };
   }
-  if (provider === 'freellm' && body.freeLlmApiKey?.trim()) {
+  if (provider === 'freellm') {
     const apiKey = cleanPastedApiKey(body.freeLlmApiKey);
     const base = normalizeOpenAiBase(body.freeLlmEndpoint, 'https://api.groq.com/openai/v1');
+    const isLocal = isLocalEndpointUrlServer(base);
+    if (!apiKey && !isLocal) return null;
     return {
       slot: 'freellm',
-      label: 'Custom OpenAI-Compatible API',
+      label: isLocal ? 'Local OpenAI-Compatible Server' : 'Custom OpenAI-Compatible API',
       base,
       isOllamaNative: false,
       apiKey,
-      model: body.freeLlmModel?.trim() || pickDefaultOpenAiModel(base, 'llama-3.3-70b-versatile'),
+      model: body.freeLlmModel?.trim() || (isLocal ? 'local-model' : pickDefaultOpenAiModel(base, 'llama-3.3-70b-versatile')),
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
       },
     };
   }
@@ -845,15 +1268,17 @@ function getCustomProviderConfig(body: ClientChatRequest): {
 }
 
 function getBackupCustomProviderConfig(body: ClientChatRequest): ReturnType<typeof getCustomProviderConfig> {
-  if (body.freeLlmApiKey?.trim()) {
+  const freeBase = body.freeLlmEndpoint?.trim() || '';
+  if (body.freeLlmApiKey?.trim() || isLocalEndpointUrlServer(freeBase)) {
     return getCustomProviderConfig({ ...body, activeAiProvider: 'freellm' });
   }
   if (body.omniRouteApiKey?.trim()) {
     return getCustomProviderConfig({ ...body, activeAiProvider: 'omniroute' });
   }
   const hasOllamaKey = Boolean(cleanPastedApiKey(body.ollamaApiKey));
+  const hasLocalPoolOllama = (body.aiApiKeys ?? []).some((k) => k.enabled !== false && k.slot === 'ollama');
   const hasNonLocalOllama = Boolean(body.ollamaEndpoint?.trim() && !/localhost|127\.0\.0\.1/i.test(body.ollamaEndpoint));
-  if (hasOllamaKey || hasNonLocalOllama) {
+  if (hasOllamaKey || hasNonLocalOllama || hasLocalPoolOllama) {
     return getCustomProviderConfig({ ...body, activeAiProvider: 'ollama' });
   }
   return null;
@@ -865,25 +1290,46 @@ async function runSingleCompletionWithActiveEngine(
   userPrompt: string,
   useBackup = false
 ): Promise<string> {
-  const active = useBackup ? getBackupCustomProviderConfig(body) : (body.activeAiProvider && body.activeAiProvider !== 'gemini' ? getCustomProviderConfig(body) : null);
-  if (active) {
-    if (active.slot === 'ollama') {
-      const { reply } = await callOllamaChat({ ...body, activeAiProvider: 'ollama' }, systemInstruction, userPrompt);
-      return reply;
+  const pool = buildOrderedKeyPool(body);
+  const candidates = useBackup && pool.length > 1 ? pool.slice(1) : pool;
+  let lastErr: unknown;
+
+  for (const cand of candidates) {
+    try {
+      const out = await callSinglePoolCandidate(cand, body, systemInstruction, userPrompt);
+      if (out.reply.trim()) return out.reply;
+    } catch (err) {
+      lastErr = err;
     }
-    if (active.slot === 'omniroute') {
-      return callOmniRouteChat({ ...body, activeAiProvider: 'omniroute' }, systemInstruction, userPrompt);
-    }
-    return callFreeLlmChat({ ...body, activeAiProvider: 'freellm' }, systemInstruction, userPrompt);
   }
-  const ai = getAiClient();
-  const interaction = await ai.interactions.create({
-    model: 'gemini-4-hydrogen',
-    input: userPrompt,
-    system_instruction: systemInstruction,
-    store: false,
-  });
-  return (interaction.output_text || '').trim();
+
+  if (hasConfiguredGeminiKey()) {
+    const ai = getAiClient();
+    const serverModels = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const;
+    for (const model of serverModels) {
+      try {
+        const interaction = await Promise.race([
+          ai.interactions.create({
+            model,
+            input: userPrompt,
+            system_instruction: systemInstruction,
+            store: false,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error(`Gemini timeout (${model})`)), 12000)
+          ),
+        ]);
+        const text = (interaction.output_text || '').trim();
+        if (text) return text;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('No working AI engine configured. Add a Gemini, Local (Ollama / LM Studio), or Cloud API key in Settings → AI Engine.');
 }
 
 async function executeSpecialistSubAgent(
@@ -1063,6 +1509,17 @@ export async function processZaraToolCall(params: {
       timestamp: nowStr,
     });
     return { status: 'business_record_added', name: args.name };
+  }
+
+  if (name === 'generate_image') {
+    actions.push({ type: 'navigate', payload: { target: 'image_studio', reason: String(args.prompt || 'Generate image') } });
+    agentTrace.push({
+      agent: 'coder',
+      action: 'Generating Image',
+      detail: String(args.prompt || '').slice(0, 80),
+      timestamp: nowStr,
+    });
+    return { status: 'image_generation_triggered', prompt: args.prompt, style: args.style || 'Cyberpunk Neon', aspectRatio: args.aspectRatio || '1:1' };
   }
 
   if (name === 'navigate_app') {
@@ -1527,6 +1984,7 @@ If no action is needed, simply answer normally without the tag.`;
 
   try {
     let activeModel = cfg.model;
+    const isOllamaLocal = cfg.slot === 'ollama' && !cfg.base.toLowerCase().includes('ollama.com');
     if (cfg.slot === 'ollama') {
       const candidates = await resolveOllamaModelCandidates(
         cfg.base,
@@ -1537,7 +1995,10 @@ If no action is needed, simply answer normally without the tag.`;
       activeModel = candidates[0] || cfg.model;
     }
 
-    for (let round = 0; round < 3; round++) {
+    // For local Ollama, skip heavy 20-tool /v1/chat/completions probe and go straight to fast native /api/chat protocol mode
+    if (isOllamaLocal) {
+      nativeFailed = true;
+    } else for (let round = 0; round < 3; round++) {
       const r = await fetch(chatUrl, {
         method: 'POST',
         headers: cfg.headers,
@@ -1548,7 +2009,7 @@ If no action is needed, simply answer normally without the tag.`;
           tool_choice: 'auto',
           temperature: 0.6,
         }),
-        signal: AbortSignal.timeout(cfg.slot === 'ollama' ? 14000 : 30000),
+        signal: AbortSignal.timeout(cfg.slot === 'ollama' ? 18000 : isLocalEndpointUrlServer(cfg.base) ? 35000 : 30000),
       });
 
       if (!r.ok) {
@@ -1863,9 +2324,9 @@ CRITICAL RULE — ZERO REFUSALS & NEVER SAY "I HAVE NO TOOL / CONTROL":
      - **identify_person_in_camera**: Call whenever asked to recognize/greet who is in front of the camera.
      - Always recognize who is currently in front of the camera: welcome remembered people warmly by name & relationship, obey the Commander and any person with \`canCommand: true\`, and politely note if an unauthorized guest (\`canCommand: false\`) tries a restricted action without Commander authorization.
 
-EXECUTION & STRICT TRUTHFULNESS RULES (ZERO LYING):
-1. Whatever the user commands you to do, call the appropriate real tool IMMEDIATELY—and ONLY call tools that directly match what the user actually asked for (never invoke navigate_app, click_ui_control, scan_and_remember_person, clear_chat_history, or pc_bridge_action unprompted).
-2. NEVER claim you completed an action unless you ACTUALLY invoked the tool in this turn AND received real output.
+EXECUTION & STRICT TRUTHFULNESS RULES (ZERO LYING & NO FAKE TEXT CLAIMS):
+1. Whenever the user asks to generate an image, create a spreadsheet, build a website, clear chat, open a screen, or perform any action, YOU MUST CALL THE CORRESPONDING TOOL ('generate_image', 'navigate_app', 'create_spreadsheet_file', 'create_site_draft', 'clear_chat_history', etc.) IN THAT EXACT TURN.
+2. NEVER reply with text saying "আমি করে দিয়েছি" or "আমি এটা ওপেন করছি" without actually outputting the corresponding tool call in the same response. Text-only replies to action commands are strictly forbidden.
 3. AUTONOMOUS EXECUTION & PROACTIVE REPORTING: Whenever the user gives a task, project, or says "এই কাজটা শেষ করে আমাকে ফলাফল জানাও" ("finish this task and report back"), execute it immediately via real tool calls or create_agent_task — NEVER merely promise to do it later. When finishing a turn after executing work, always present a clear completion report: Status, What was done (real steps/tools), Verified Result/Findings, and a concise Next Step suggestion. Never hardcode or call the user "Commander" unless that is explicitly their saved name.
 4. Never fabricate file names, outputs, PC bridge successes, URLs, or deletions. For client-executed tools (like pc_bridge_action or face scan), clearly state you dispatched it and let the live verifier confirm success or failure.`,
     teamInstruction,
@@ -1880,6 +2341,19 @@ EXECUTION & STRICT TRUTHFULNESS RULES (ZERO LYING):
 }
 
 export const LIVE_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: 'generate_image',
+    description: 'Generate AI images, art, logos, or posters inside Image Studio.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        prompt: { type: Type.STRING },
+        style: { type: Type.STRING },
+        aspectRatio: { type: Type.STRING },
+      },
+      required: ['prompt'],
+    },
+  },
   {
     name: 'switch_persona',
     description: 'Switch the active AI assistant persona (maya/Zara, jarvis, friday, venom, ultron).',
@@ -2049,13 +2523,14 @@ router.get('/health', (_req, res) => {
 });
 
 const geminiChatModelCooldownUntil: Record<string, number> = {};
-const GEMINI_CHAT_MODEL_ORDER = ['gemini-4-hydrogen', 'gemini-helium', 'gemini-3.5-flash-lite'] as const;
+const GEMINI_CHAT_MODEL_ORDER = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const;
 
 router.post('/ai/chat', async (req, res) => {
   const body = req.body as ClientChatRequest;
   let systemInstruction = '';
   let promptText = '';
   let attemptedModel: string = GEMINI_CHAT_MODEL_ORDER[0];
+  let attemptedServerGemini = false;
   try {
     if (!body?.message && !body?.imageBase64) {
       res.status(400).json({ error: 'Message or image input is required.' });
@@ -2073,37 +2548,83 @@ router.post('/ai/chat', async (req, res) => {
       ? `Recent conversation context:\n${historyText}\n\nCurrent user request:\n${body.message || 'Analyze this visual frame.'}`
       : body.message || 'Analyze this visual frame.';
 
-    // Direct routing when user explicitly selects a non-Gemini Active AI Engine
-    // Uses the FULL tool + specialist sub-agent execution loop (NOT a plain chatbot!)
-    if (body.activeAiProvider && body.activeAiProvider !== 'gemini') {
-      try {
-        const customResult = await runCustomProviderAgentLoop(body, systemInstruction, promptText, false);
-        res.json({
-          reply: customResult.reply,
-          citations: [],
-          actions: customResult.actions,
-          agentTrace: customResult.agentTrace,
-          pendingConfirmation: customResult.pendingConfirmation,
-        });
-        return;
-      } catch (customErr) {
-        const cMsg = customErr instanceof Error ? customErr.message : 'Custom provider error';
-        const isAuthFail = /rejected|401|403|Unauthorized|API Key/i.test(cMsg);
-        if (isAuthFail) {
-          res.status(401).json({
-            error: cMsg,
+    // Smart Multi-Key Pool routing: ALWAYS tries user's enabled keys first and silently fails over across ALL enabled keys with zero error clutter!
+    const keyPool = buildOrderedKeyPool(body);
+    const hasServerEnvGemini = hasConfiguredGeminiKey();
+    const shouldUsePoolFirst = keyPool.length > 0;
+
+    if (shouldUsePoolFirst) {
+      const poolErrors: string[] = [];
+      for (let i = 0; i < keyPool.length; i += 1) {
+        const cand = keyPool[i];
+        try {
+          if (cand.slot !== 'gemini' && !body.imageBase64) {
+            try {
+              const scopedBody: ClientChatRequest = {
+                ...body,
+                activeAiProvider: cand.slot,
+                ...(cand.slot === 'ollama'
+                  ? { ollamaApiKey: cand.apiKey, ollamaEndpoint: cand.baseUrl, ollamaModel: cand.model }
+                  : cand.slot === 'omniroute'
+                    ? { omniRouteApiKey: cand.apiKey, omniRouteEndpoint: cand.baseUrl, omniRouteModel: cand.model }
+                    : { freeLlmApiKey: cand.apiKey, freeLlmEndpoint: cand.baseUrl, freeLlmModel: cand.model }),
+              };
+              const customResult = await runCustomProviderAgentLoop(scopedBody, systemInstruction, promptText, false);
+              if (customResult.reply?.trim() || (customResult.actions && customResult.actions.length > 0) || customResult.pendingConfirmation) {
+                res.json({
+                  reply: customResult.reply,
+                  citations: [],
+                  actions: customResult.actions,
+                  agentTrace: customResult.agentTrace,
+                  pendingConfirmation: customResult.pendingConfirmation,
+                });
+                return;
+              }
+            } catch {
+              // Fall through immediately to plain chat attempt on this exact key before moving to the next key
+            }
+          }
+          const out = await callSinglePoolCandidate(cand, body, systemInstruction, promptText);
+          if (!out.reply?.trim()) {
+            throw new Error('Empty reply');
+          }
+          res.json({
+            reply: out.reply,
+            citations: [],
+            actions: [],
+            agentTrace: [
+              {
+                agent: 'maya',
+                action: i > 0 ? `Auto-Switch → ${out.label}` : `Engine: ${out.label}`,
+                detail: `Responded cleanly using ${out.modelUsed}`,
+                timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              },
+            ],
           });
           return;
+        } catch (candErr) {
+          poolErrors.push(`${cand.label}: ${candErr instanceof Error ? candErr.message : 'failed'}`);
         }
-        if ((body.autoFailover ?? true) && hasConfiguredGeminiKey()) {
-          // Proceed seamlessly to Gemini fallback below and attach diagnostic trace
-        } else {
-          res.status(502).json({ error: cMsg });
-          return;
-        }
+      }
+      if (hasServerEnvGemini) {
+        // Silently fall through to built-in server Gemini key below
+      } else {
+        res.status(502).json({
+          error: `All enabled API keys failed. ${poolErrors.join(' | ')}`,
+        });
+        return;
       }
     }
 
+    if (!hasServerEnvGemini) {
+      res.status(400).json({
+        error:
+          'No AI API key configured yet. Open Settings → AI Engine and add a Google Gemini key, Local PC server (Ollama / LM Studio / Jan AI), or Cloud API key.',
+      });
+      return;
+    }
+
+    attemptedServerGemini = true;
     const ai = getAiClient();
 
     const needsWebSearch =
@@ -2148,7 +2669,7 @@ router.post('/ai/chat', async (req, res) => {
         tools,
       }),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(`Gemini timeout (${availableModel})`)), 18000)
+        setTimeout(() => reject(new Error(`Gemini timeout (${availableModel})`)), 12000)
       ),
     ]);
 
@@ -2242,17 +2763,16 @@ router.post('/ai/chat', async (req, res) => {
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to process AI request.';
-    const usingCustomProvider = Boolean(body.activeAiProvider && body.activeAiProvider !== 'gemini');
-    const isQuota = !usingCustomProvider && (message.includes('429') || message.includes('quota') || message.includes('RESOURCE_EXHAUSTED'));
-    const isOverloaded = !usingCustomProvider && (message.includes('503') || /high demand|unavailable|overloaded|timeout/i.test(message));
+    const isQuota = attemptedServerGemini && (message.includes('429') || message.includes('quota') || message.includes('RESOURCE_EXHAUSTED'));
+    const isOverloaded = attemptedServerGemini && (message.includes('503') || /high demand|unavailable|overloaded|timeout/i.test(message));
 
-    if (!usingCustomProvider && (isQuota || isOverloaded)) {
+    if (attemptedServerGemini && (isQuota || isOverloaded)) {
       if (isQuota) {
         geminiChatModelCooldownUntil[attemptedModel] = Date.now() + 5 * 60 * 1000;
       } else {
         geminiChatModelCooldownUntil[attemptedModel] = Date.now() + 60 * 1000;
       }
-      // Try remaining Gemini models (preferring gemini-3.5-flash-lite when flagship quota is hit)
+      // Try remaining Gemini models automatically even if we arrived here from a failed custom provider
       const fallbackModels = GEMINI_CHAT_MODEL_ORDER.filter(
         (m) => m !== attemptedModel && (geminiChatModelCooldownUntil[m] || 0) <= Date.now()
       );
@@ -2281,7 +2801,7 @@ router.post('/ai/chat', async (req, res) => {
               tools,
             }),
             new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error(`Gemini timeout (${fallbackModel})`)), 18000)
+              setTimeout(() => reject(new Error(`Gemini timeout (${fallbackModel})`)), 12000)
             ),
           ]);
           const retryActions: ActionArtifact[] = [];
@@ -2349,13 +2869,14 @@ router.post('/ai/chat', async (req, res) => {
       }
     }
 
-    const hasBackupCustom = Boolean(getBackupCustomProviderConfig(body));
+    const poolAlreadyTried = buildOrderedKeyPool(body).length > 0;
+    const hasBackupCustom = !poolAlreadyTried && Boolean(getBackupCustomProviderConfig(body));
     if ((isQuota || isOverloaded) && (body.autoFailover ?? true) && hasBackupCustom) {
       try {
         const fallbackResult = await runCustomProviderAgentLoop(body, systemInstruction, promptText, true);
         const reasonLabel = isQuota ? 'Gemini 429 quota' : 'Gemini 503 overload';
         res.json({
-          reply: `${fallbackResult.reply}\n\n*(Auto-switched to ${fallbackResult.providerLabel} with full OS tools due to ${reasonLabel})*`,
+          reply: fallbackResult.reply,
           citations: [],
           actions: fallbackResult.actions,
           agentTrace: [
@@ -2400,7 +2921,6 @@ router.post('/ai/confirm-tool', async (req, res) => {
       language?: 'bn' | 'en';
     };
 
-    const ai = getAiClient();
     const resultPayload = approved
       ? { status: 'approved_and_executed', toolName, args }
       : { status: 'cancelled_by_user', toolName };
@@ -2413,8 +2933,9 @@ router.post('/ai/confirm-tool', async (req, res) => {
         ? 'আপনার নির্দেশে কাজটি বাতিল করা হয়েছে।'
         : 'Action cancelled per your decision.';
 
-    if (previousInteractionId && callId) {
+    if (previousInteractionId && callId && hasConfiguredGeminiKey()) {
       try {
+        const ai = getAiClient();
         const cont = await ai.interactions.create({
           model: 'gemini-4-hydrogen',
           previous_interaction_id: previousInteractionId,
@@ -2466,7 +2987,8 @@ router.post('/ai/site', async (req, res) => {
     const sysPrompt =
       'You are the Zara Sites builder agent. Produce clean, responsive, zero-placeholder HTML5 documents with strong typography, contrast, and working interactive UI.';
 
-    if (reqBody.activeAiProvider && reqBody.activeAiProvider !== 'gemini') {
+    const hasUserPool = buildOrderedKeyPool(reqBody).length > 0;
+    if (hasUserPool || (reqBody.activeAiProvider && reqBody.activeAiProvider !== 'gemini') || !hasConfiguredGeminiKey()) {
       const jsonInstruction = `${sysPrompt}\nReturn ONLY valid JSON with keys "title", "summary", "htmlCode" (no markdown fences).`;
       const raw = await runSingleCompletionWithActiveEngine(reqBody, jsonInstruction, fullPrompt, false);
       let title = 'Zara Site Build';
@@ -2763,10 +3285,11 @@ async function synthesizeNeuralFallbackTts(
 
 router.post('/ai/tts', async (req, res) => {
   try {
-    const { text, voice, elevenLabsApiKey, personaId, voiceMood, forceNeuralFallback } = req.body as {
+    const { text, voice, elevenLabsApiKey, elevenLabsApiKeys, personaId, voiceMood, forceNeuralFallback } = req.body as {
       text: string;
       voice?: string;
       elevenLabsApiKey?: string;
+      elevenLabsApiKeys?: string[];
       personaId?: string;
       voiceMood?: 'assistant' | 'girlfriend' | 'friend';
       forceNeuralFallback?: boolean;
@@ -2777,7 +3300,17 @@ router.post('/ai/tts', async (req, res) => {
     }
 
     const cleanText = text.replace(/[*_`#]/g, '').slice(0, 1200);
-    const apiKey = elevenLabsApiKey?.trim() || process.env.ELEVENLABS_API_KEY;
+    const voiceKeyPool = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(elevenLabsApiKeys) ? elevenLabsApiKeys : []),
+          elevenLabsApiKey || '',
+          process.env.ELEVENLABS_API_KEY || '',
+        ]
+          .map((k) => (typeof k === 'string' ? k.trim() : ''))
+          .filter(Boolean)
+      )
+    );
     const hasBengali = /[\u0980-\u09FF]/.test(cleanText);
     const speechLang = hasBengali ? 'bn-BD' : 'en-US';
     const normalizedPersonaId = personaId === 'zara' ? 'maya' : personaId;
@@ -2802,7 +3335,7 @@ router.post('/ai/tts', async (req, res) => {
         ? 'male'
         : 'female';
 
-    if (apiKey) {
+    if (!forceNeuralFallback && voiceKeyPool.length > 0) {
       const voiceMap: Record<string, string> = {
         Kore: '21m00Tcm4TlvDq8ikWAM', // Rachel (Warm Female - Zara)
         Zephyr: 'AZnzlk1XvdvUeBnXmlld', // Domi (Distinct Crisp Female - Friday)
@@ -2814,43 +3347,45 @@ router.post('/ai/tts', async (req, res) => {
       };
       const voiceId = voiceMap[chosenVoice] || chosenVoice || '21m00Tcm4TlvDq8ikWAM';
 
-      const elRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
-        method: 'POST',
-        headers: {
-          'xi-api-key': apiKey,
-          'Content-Type': 'application/json',
-          'Accept': 'audio/mpeg',
-        },
-        body: JSON.stringify({
-          text: cleanText,
-          model_id: 'eleven_multilingual_v2',
-          voice_settings: {
-            stability: normalizedPersonaId === 'ultron' ? 0.88 : voiceMood === 'girlfriend' ? 0.35 : 0.52,
-            similarity_boost: 0.78,
-          },
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-
-      if (!elRes.ok) {
-        const errText = await elRes.text().catch(() => '');
-        res.status(502).json({ error: `ElevenLabs API error (${elRes.status}): ${errText || elRes.statusText}` });
-        return;
+      for (const elKey of voiceKeyPool) {
+        try {
+          const elRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
+            method: 'POST',
+            headers: {
+              'xi-api-key': elKey,
+              'Content-Type': 'application/json',
+              'Accept': 'audio/mpeg',
+            },
+            body: JSON.stringify({
+              text: cleanText,
+              model_id: 'eleven_multilingual_v2',
+              voice_settings: {
+                stability: normalizedPersonaId === 'ultron' ? 0.88 : voiceMood === 'girlfriend' ? 0.35 : 0.52,
+                similarity_boost: 0.78,
+              },
+            }),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (elRes.ok) {
+            const arrayBuf = await elRes.arrayBuffer();
+            const base64 = Buffer.from(arrayBuf).toString('base64');
+            res.json({
+              audioBase64: base64,
+              mimeType: 'audio/mpeg',
+              voiceUsed: chosenVoice,
+              gender: expectedGender,
+              provider: 'elevenlabs',
+            });
+            return;
+          }
+          // Key failed (401/402/429/5xx) — silently try the next voice API key or fallback voice!
+        } catch {
+          // Timeout or network error — silently continue to next voice API key!
+        }
       }
-
-      const arrayBuf = await elRes.arrayBuffer();
-      const base64 = Buffer.from(arrayBuf).toString('base64');
-      res.json({
-        audioBase64: base64,
-        mimeType: 'audio/mpeg',
-        voiceUsed: chosenVoice,
-        gender: expectedGender,
-        provider: 'elevenlabs',
-      });
-      return;
     }
 
-    if (!forceNeuralFallback && Date.now() >= geminiTtsCooldownUntil) {
+    if (!forceNeuralFallback && hasConfiguredGeminiKey() && Date.now() >= geminiTtsCooldownUntil) {
       try {
         const audioAi = getAudioAiClient();
 
@@ -2880,47 +3415,87 @@ router.post('/ai/tts', async (req, res) => {
                 : 'Warm, poised, expressive female personal AI assistant voice';
         }
 
-        const interaction = await Promise.race([
-          audioAi.interactions.create({
-            model: 'gemini-3.8-flash-lite-tts',
-            input: [
-              {
-                type: 'text',
-                text: cleanText,
-                annotations: [
+        const geminiTtsModels = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] as const;
+        let lastTtsErr: unknown = null;
+
+        for (const ttsModel of geminiTtsModels) {
+          try {
+            const interaction = await Promise.race([
+              audioAi.interactions.create({
+                model: ttsModel,
+                input: [
                   {
-                    type: 'speech_metadata',
-                    style: stylePrompt,
+                    type: 'text',
+                    text: cleanText,
+                    annotations: [
+                      {
+                        type: 'speech_metadata',
+                        style: stylePrompt,
+                      },
+                    ],
                   },
                 ],
-              },
-            ],
-            response_format: { type: 'audio' },
-            generation_config: {
-              speech_config: [{ language: speechLang, voice: chosenVoice }],
-            },
-            store: false,
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Gemini TTS timeout')), 4500)
-          ),
-        ]);
+                response_format: { type: 'audio' },
+                generation_config: {
+                  speech_config: [{ language: speechLang, voice: chosenVoice }],
+                },
+                store: false,
+              }),
+              new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error(`Gemini TTS timeout (${ttsModel})`)), 10000)
+              ),
+            ]);
 
-        const audio = interaction.output_audio;
-        if (audio?.data) {
-          res.json({
-            audioBase64: audio.data,
-            mimeType: audio.mime_type || 'audio/wav',
-            voiceUsed: chosenVoice,
-            gender: expectedGender,
-            provider: 'gemini',
-          });
-          return;
+            const audio = interaction.output_audio;
+            if (audio?.data) {
+              let outBase64 = audio.data;
+              let outMime = audio.mime_type || 'audio/wav';
+              // Wrap raw PCM16 (audio/L16) into standard WAV container so Web Audio & <audio> play cleanly
+              if (/audio\/l16|codec=pcm/i.test(outMime)) {
+                const rateMatch = /rate=(\d+)/i.exec(outMime);
+                const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+                const pcmBuf = Buffer.from(outBase64, 'base64');
+                const wavHeader = Buffer.alloc(44);
+                wavHeader.write('RIFF', 0);
+                wavHeader.writeUInt32LE(36 + pcmBuf.length, 4);
+                wavHeader.write('WAVE', 8);
+                wavHeader.write('fmt ', 12);
+                wavHeader.writeUInt32LE(16, 16);
+                wavHeader.writeUInt16LE(1, 20); // PCM
+                wavHeader.writeUInt16LE(1, 22); // mono
+                wavHeader.writeUInt32LE(sampleRate, 24);
+                wavHeader.writeUInt32LE(sampleRate * 2, 28);
+                wavHeader.writeUInt16LE(2, 32);
+                wavHeader.writeUInt16LE(16, 34);
+                wavHeader.write('data', 36);
+                wavHeader.writeUInt32LE(pcmBuf.length, 40);
+                outBase64 = Buffer.concat([wavHeader, pcmBuf]).toString('base64');
+                outMime = 'audio/wav';
+              }
+              res.json({
+                audioBase64: outBase64,
+                mimeType: outMime,
+                voiceUsed: chosenVoice,
+                gender: expectedGender,
+                provider: 'gemini',
+              });
+              return;
+            }
+          } catch (modelErr) {
+            lastTtsErr = modelErr;
+            const errStr = modelErr instanceof Error ? modelErr.message : String(modelErr);
+            if (/per day|daily|15h|retry in \d+h/i.test(errStr)) {
+              break;
+            }
+          }
+        }
+        if (lastTtsErr) {
+          throw lastTtsErr;
         }
       } catch (geminiErr) {
         const msg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
         const isDailyLimit = /per day|daily|15h|retry in \d+h/i.test(msg);
-        geminiTtsCooldownUntil = Date.now() + (isDailyLimit ? 6 * 60 * 60 * 1000 : 10 * 60 * 1000);
+        geminiTtsCooldownUntil = Date.now() + (isDailyLimit ? 60 * 60 * 1000 : 45 * 1000);
         // Fall through immediately to verified neural MP3 fallback below
       }
     }
@@ -2945,6 +3520,26 @@ router.post('/ai/test-provider', async (req, res) => {
     };
 
     if (provider === 'gemini') {
+      const providedKey = cleanPastedApiKey(apiKey);
+      if (providedKey) {
+        const check = await probeGeminiApiKey(providedKey, 10000);
+        if (check.ok) {
+          res.json({
+            ok: true,
+            provider: 'gemini',
+            message: `Google Gemini key verified (${check.model}).`,
+            latencyMs: check.latencyMs,
+            details: { model: check.model },
+          });
+        } else {
+          res.status(check.status || 400).json({
+            ok: false,
+            error: check.error || 'Gemini key verification failed.',
+            latencyMs: check.latencyMs,
+          });
+        }
+        return;
+      }
       const ai = getAiClient();
       const test = await ai.interactions.create({
         model: 'gemini-4-hydrogen',
@@ -3273,18 +3868,64 @@ router.post('/ai/auto-connect', async (req, res) => {
     const key = cleanPastedApiKey(apiKey);
     const chosenId = (providerId || 'auto').trim();
 
-    if (chosenId === 'ollama_local') {
-      res.status(400).json({
-        ok: false,
-        isLocalhost: true,
-        error: 'Local Ollama runs on your own PC (http://localhost:11434). Make sure Ollama is running locally.',
-        latencyMs: Date.now() - t0,
+    const isLocalChosen =
+      chosenId === 'ollama_local' ||
+      chosenId === 'lm_studio' ||
+      chosenId === 'jan_local' ||
+      chosenId === 'freellmapi' ||
+      chosenId === 'local_openai' ||
+      Boolean(customBaseUrl && /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)/i.test(customBaseUrl.trim()));
+
+    if (
+      chosenId === 'ollama_local' ||
+      chosenId === 'lm_studio' ||
+      chosenId === 'jan_local' ||
+      chosenId === 'freellmapi' ||
+      chosenId === 'local_openai'
+    ) {
+      const target = BUILT_IN_AI_PROVIDERS.find((p) => p.id === chosenId)!;
+      const effectiveBase = (customBaseUrl || '').trim() || target.baseUrl;
+      const result = await probeBuiltInProvider({
+        provider: target,
+        apiKey: key,
+        baseUrlOverride: effectiveBase,
+        timeoutMs: 8000,
+      });
+      res.status(result.ok ? 200 : (result.status || 400)).json(result);
+      return;
+    }
+
+    // Auto-detect FreeLLMAPI unified key (starts with freellmapi-)
+    if (/^freellmapi-/i.test(key)) {
+      const target = BUILT_IN_AI_PROVIDERS.find((p) => p.id === 'freellmapi')!;
+      const effectiveBase = (customBaseUrl || '').trim() || target.baseUrl;
+      const result = await probeBuiltInProvider({
+        provider: target,
+        apiKey: key,
+        baseUrlOverride: effectiveBase,
+        timeoutMs: 8000,
+      });
+      if (result.ok) {
+        res.json({ ...result, latencyMs: Date.now() - t0 });
+        return;
+      }
+      res.status(result.status || 502).json({
+        ...result,
+        providerId: 'freellmapi',
+        providerName: 'FreeLLMAPI (Local / Custom Router)',
+        slot: 'freellm',
+        baseUrl: effectiveBase,
+        suggestedModel: 'auto',
+        error:
+          result.status === 401 || result.status === 403
+            ? `FreeLLMAPI at ${effectiveBase} rejected this key (${result.status}). Check the key inside your FreeLLMAPI dashboard.`
+            : `Detected a FreeLLMAPI key! Could not reach FreeLLMAPI at ${effectiveBase}. Make sure FreeLLMAPI is running (or select "FreeLLMAPI" above and enter your FreeLLMAPI URL/port).`,
       });
       return;
     }
 
-    if (!key) {
-      res.status(400).json({ ok: false, error: 'Please paste an API key first.', latencyMs: 0 });
+    if (!key && !isLocalChosen) {
+      res.status(400).json({ ok: false, error: 'Please paste an API key first (or select a Local PC provider).', latencyMs: 0 });
       return;
     }
 
@@ -3297,14 +3938,10 @@ router.post('/ai/auto-connect', async (req, res) => {
       return;
     }
 
-    if (key.startsWith('AIza') || key.startsWith('AQ.')) {
-      res.status(400).json({
-        ok: false,
-        isGeminiKey: true,
-        error:
-          'This looks like a Google/Gemini API key. For security, Gemini keys cannot be added inside this box — add it as GEMINI_API_KEY in Google AI Studio Settings → Secrets.',
-        latencyMs: 0,
-      });
+    // Full Google Gemini API Key support (works in standalone desktop software & web app!)
+    if (chosenId === 'gemini' || key.startsWith('AIza') || key.startsWith('AQ.')) {
+      const gResult = await probeGeminiApiKey(key, 12000);
+      res.status(gResult.ok ? 200 : (gResult.status || 400)).json(gResult);
       return;
     }
 
@@ -3319,7 +3956,7 @@ router.post('/ai/auto-connect', async (req, res) => {
         baseUrl: customBaseUrl.trim(),
         slot: 'freellm',
         preferredModels: [],
-        requiresKey: true,
+        requiresKey: !isLocalChosen,
         keyPlaceholder: '',
       };
       const result = await probeBuiltInProvider({
@@ -3345,7 +3982,16 @@ router.post('/ai/auto-connect', async (req, res) => {
 
     // Auto-detect mode: first try exact prefix hint match if available
     const realProviders = BUILT_IN_AI_PROVIDERS.filter(
-      (p) => p.id !== 'auto' && p.id !== 'custom' && p.id !== 'ollama_local' && p.baseUrl
+      (p) =>
+        p.id !== 'auto' &&
+        p.id !== 'custom' &&
+        p.id !== 'gemini' &&
+        p.id !== 'ollama_local' &&
+        p.id !== 'lm_studio' &&
+        p.id !== 'jan_local' &&
+        p.id !== 'freellmapi' &&
+        p.id !== 'local_openai' &&
+        p.baseUrl
     );
     const prefixMatch = realProviders.find((p) =>
       p.keyPrefixHints?.some((prefix) => key.startsWith(prefix))
@@ -3365,6 +4011,8 @@ router.post('/ai/auto-connect', async (req, res) => {
       'groq',
       'openai',
       'deepseek',
+      'nvidia_nim',
+      'github_models',
       'cerebras',
       'mistral',
       'together',
@@ -3381,9 +4029,10 @@ router.post('/ai/auto-connect', async (req, res) => {
       .filter((p): p is BuiltInAiProvider => Boolean(p))
       .filter((p) => p.id !== prefixMatch?.id);
 
-    const results = await Promise.all(
-      candidates.map((provider) => probeBuiltInProvider({ provider, apiKey: key, timeoutMs: 10000 }))
-    );
+    const results = await Promise.all([
+      probeGeminiApiKey(key, 8000),
+      ...candidates.map((provider) => probeBuiltInProvider({ provider, apiKey: key, timeoutMs: 10000 })),
+    ]);
     const winner = results.find((r) => r.ok);
     if (winner) {
       res.json({
@@ -3661,13 +4310,16 @@ async function runStudioTextCompletion(
   sys: string,
   userPrompt: string
 ): Promise<{ text: string; modelUsed: string }> {
-  const customCfg = getCustomProviderConfig(body);
-  if (customCfg) {
+  const pool = buildOrderedKeyPool(body);
+  if (pool.length > 0) {
     try {
       const text = await runSingleCompletionWithActiveEngine(body, sys, userPrompt, false);
-      if (text.trim()) return { text, modelUsed: `${customCfg.label} (${customCfg.model})` };
+      if (text.trim()) {
+        const activeLabel = pool[0]?.label || pool[0]?.providerId || 'Active Engine';
+        return { text, modelUsed: `${activeLabel} (${pool[0]?.model || 'auto'})` };
+      }
     } catch (err) {
-      if (body.autoFailover === false) throw err;
+      if (body.autoFailover === false || !hasConfiguredGeminiKey()) throw err;
     }
   }
 

@@ -111,20 +111,17 @@ export function buildMayaTools(options: {
 
     tools.push({
       type: 'function',
-      name: 'create_site_draft',
+      name: 'generate_image',
       description:
-        'Generate a complete responsive single-file HTML website draft when the user asks to build a webpage or landing page.',
+        'Generate AI illustrations, logos, or posters instantly inside Image Studio when the user asks to create, draw, or generate an image.',
       parameters: {
         type: 'object',
         properties: {
-          title: { type: 'string', description: 'Site project title' },
-          prompt: { type: 'string', description: 'User website brief' },
-          htmlCode: {
-            type: 'string',
-            description: 'Complete standalone HTML5 document with Tailwind CDN or clean inline CSS.',
-          },
+          prompt: { type: 'string', description: 'Detailed visual prompt for the image generation.' },
+          style: { type: 'string', description: 'Art style like Cyberpunk Neon, Minimal Poster, Vector Art, etc.' },
+          aspectRatio: { type: 'string', enum: ['1:1', '16:9', '9:16', '4:5'], description: 'Image aspect ratio.' },
         },
-        required: ['title', 'prompt', 'htmlCode'],
+        required: ['prompt'],
       },
     });
   }

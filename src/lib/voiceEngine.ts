@@ -1,4 +1,5 @@
 import { PERSONAS } from '../config/personas';
+import { getEnabledVoiceApiKeys } from './apiKeyPool';
 import type { PersonaId, VoiceMood } from '../types/maya';
 
 const FEMALE_NAME_HINTS = [
@@ -622,7 +623,8 @@ export async function speakWithPersonaVoice(params: {
     params.onEnd?.();
   };
 
-  const hasCustomElevenLabs = Boolean(params.elevenLabsApiKey?.trim());
+  const elevenLabsApiKeys = getEnabledVoiceApiKeys(params.elevenLabsApiKey);
+  const hasCustomElevenLabs = elevenLabsApiKeys.length > 0;
   const skipServerTts = !hasCustomElevenLabs && Date.now() < serverTtsCooldownUntil;
 
   if (!skipServerTts) {
@@ -630,7 +632,7 @@ export async function speakWithPersonaVoice(params: {
       let res: Response | null = null;
       try {
         const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 8500);
+        const timeoutId = window.setTimeout(() => controller.abort(), 13000);
         res = await fetch('/api/ai/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -639,7 +641,8 @@ export async function speakWithPersonaVoice(params: {
             voice: targetVoice,
             personaId: params.personaId,
             voiceMood: mood,
-            elevenLabsApiKey: params.elevenLabsApiKey,
+            elevenLabsApiKey: elevenLabsApiKeys[0] || params.elevenLabsApiKey,
+            elevenLabsApiKeys,
           }),
           signal: controller.signal,
         }).finally(() => window.clearTimeout(timeoutId));
@@ -647,8 +650,8 @@ export async function speakWithPersonaVoice(params: {
         res = null;
       }
 
-      // Fast direct neural MP3 retry if primary TTS timed out or errored (prevents OS male voice fallback)
-      if ((!res || !res.ok) && !hasCustomElevenLabs && myGen === speechGenId) {
+      // Fast direct neural MP3 retry if primary TTS timed out or errored (never fail silently or return error)
+      if ((!res || !res.ok) && myGen === speechGenId) {
         try {
           const retryCtrl = new AbortController();
           const retryTimeout = window.setTimeout(() => retryCtrl.abort(), 7000);

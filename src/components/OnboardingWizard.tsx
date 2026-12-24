@@ -18,10 +18,19 @@ import {
   Volume2,
   Zap,
 } from 'lucide-react';
+import { BUILT_IN_AI_PROVIDERS } from '../config/aiProviders';
 import { PERSONAS, SPECIALIST_AGENTS } from '../config/personas';
+import {
+  isLocalEndpointUrl,
+  loadActiveApiKeyId,
+  loadApiKeyPool,
+  saveActiveApiKeyId,
+  saveApiKeyPool,
+  saveElevenLabsApiKey,
+} from '../lib/apiKeyPool';
 import { extractFaceDescriptorFromSource, extractVoiceSignature } from '../lib/faceBiometrics';
 import { speakWithPersonaVoice } from '../lib/voiceEngine';
-import type { LanguageCode, PersonaId, UserSettings } from '../types/maya';
+import type { ApiKeySlot, LanguageCode, PersonaId, SavedAiApiKey, UserSettings } from '../types/maya';
 import { PersonaAvatar } from './PersonaAvatar';
 
 export interface CommanderBiometricsDraft {
@@ -134,8 +143,103 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [flashHex, setFlashHex] = useState<string | null>(null);
   const [previewingVoice, setPreviewingVoice] = useState<PersonaId | null>(null);
 
-  // Step 5: 8-Node Orbiting Agent Constellation
+  // Step 5: 8-Node Orbiting Agent Constellation + Optional First-Launch API Key Setup (NO default keys!)
   const constellationCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [setupProviderId, setSetupProviderId] = useState<string>('auto');
+  const [setupApiKey, setSetupApiKey] = useState<string>('');
+  const [setupBaseUrl, setSetupBaseUrl] = useState<string>('');
+  const [setupElevenLabsKey, setSetupElevenLabsKey] = useState<string>('');
+  const [setupStatus, setSetupStatus] = useState<{ kind: 'idle' | 'busy' | 'ok' | 'err'; text?: string }>({ kind: 'idle' });
+  const [setupSavedCount, setSetupSavedCount] = useState<number>(() => loadApiKeyPool().length);
+
+  const handleSaveInitialApiKey = async () => {
+    const cleanKey = setupApiKey.trim();
+    const provDef = BUILT_IN_AI_PROVIDERS.find((p) => p.id === setupProviderId) ?? BUILT_IN_AI_PROVIDERS[0];
+    const effectiveUrl = setupBaseUrl.trim() || provDef.baseUrl || '';
+    const isLocal =
+      setupProviderId === 'ollama_local' ||
+      setupProviderId === 'lm_studio' ||
+      setupProviderId === 'jan_local' ||
+      setupProviderId === 'local_openai' ||
+      isLocalEndpointUrl(effectiveUrl);
+
+    if (!cleanKey && !isLocal) {
+      setSetupStatus({ kind: 'err', text: 'Paste an API key or select a Local PC engine (Ollama / LM Studio / Jan).' });
+      return;
+    }
+
+    setSetupStatus({ kind: 'busy', text: 'Connecting & saving key...' });
+    try {
+      const res = await fetch('/api/ai/auto-connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: cleanKey,
+          providerId: setupProviderId,
+          customBaseUrl: isLocal || setupProviderId === 'custom' ? effectiveUrl : undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        providerId?: string;
+        providerName?: string;
+        slot?: ApiKeySlot;
+        baseUrl?: string;
+        model?: string;
+        suggestedModel?: string;
+        error?: string;
+      };
+      const inferredGemini = cleanKey.startsWith('AIza') || cleanKey.startsWith('AQ.');
+      const slot: ApiKeySlot = (data.slot || (inferredGemini ? 'gemini' : provDef.slot)) as ApiKeySlot;
+      const baseUrl =
+        data.baseUrl ||
+        (inferredGemini ? 'https://generativelanguage.googleapis.com/v1beta' : effectiveUrl);
+      const model =
+        data.model ||
+        data.suggestedModel ||
+        (inferredGemini ? 'gemini-2.5-flash' : provDef.preferredModels[0]) ||
+        'auto';
+
+      if (baseUrl) {
+        const currentPool = loadApiKeyPool();
+        const entry: SavedAiApiKey = {
+          id: `key_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          label: data.providerName || (inferredGemini ? 'Google Gemini' : provDef.label),
+          providerId: data.providerId || (inferredGemini ? 'gemini' : setupProviderId),
+          slot,
+          apiKey: cleanKey,
+          baseUrl,
+          model,
+          enabled: true,
+          isLocal: isLocalEndpointUrl(baseUrl),
+          addedAtMs: Date.now(),
+        };
+        const nextPool = [...currentPool, entry];
+        saveApiKeyPool(nextPool);
+        saveActiveApiKeyId(entry.id);
+        setSetupSavedCount(nextPool.length);
+        setSettings((s) => ({
+          ...s,
+          aiApiKeys: nextPool,
+          activeApiKeyId: entry.id,
+          activeAiProvider: slot,
+          ...(slot === 'gemini' ? { geminiApiKey: cleanKey } : {}),
+        }));
+        setSetupApiKey('');
+        setSetupStatus({
+          kind: res.ok && data.ok ? 'ok' : 'err',
+          text:
+            res.ok && data.ok
+              ? `Connected & saved: ${entry.label} (${model})`
+              : `Saved ${entry.label} (${model}) — test note: ${data.error || 'verify later in Settings.'}`,
+        });
+      } else {
+        setSetupStatus({ kind: 'err', text: data.error || 'Could not detect provider. Choose it from the dropdown.' });
+      }
+    } catch (err) {
+      setSetupStatus({ kind: 'err', text: err instanceof Error ? err.message : 'Network error' });
+    }
+  };
 
   const activeAccentHex = (PERSONAS[persona] ?? PERSONAS.maya).accentHex;
 
@@ -827,12 +931,27 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const finishWizard = () => {
     stopEyesCamera();
+    const cleanEleven = setupElevenLabsKey.trim();
+    if (cleanEleven) {
+      saveElevenLabsApiKey(cleanEleven);
+    }
+    const pool = loadApiKeyPool();
+    const activeId = loadActiveApiKeyId() || pool[0]?.id || '';
+    const activeItem = pool.find((k) => k.id === activeId);
+    const firstGemini = pool.find((k) => k.slot === 'gemini' && k.enabled && k.apiKey.trim());
+    const finalSettings: UserSettings = {
+      ...settings,
+      ...(cleanEleven ? { elevenLabsApiKey: cleanEleven } : {}),
+      ...(pool.length > 0 ? { aiApiKeys: pool, activeApiKeyId: activeItem?.id || '' } : {}),
+      ...(activeItem ? { activeAiProvider: activeItem.slot } : {}),
+      ...(firstGemini ? { geminiApiKey: firstGemini.apiKey } : {}),
+    };
     const hasBio = Boolean(commanderFaceDescriptor || commanderVoiceSig);
     onComplete({
       displayName: name.trim() || 'Commander',
       language: lang,
       activePersona: persona,
-      settings,
+      settings: finalSettings,
       ...(hasBio
         ? {
             commanderBiometrics: {
@@ -1598,6 +1717,146 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 {/* Live Orbiting 8-Node Constellation Canvas */}
                 <div className="rounded-2xl border border-sky-500/20 bg-[#050811] overflow-hidden">
                   <canvas ref={constellationCanvasRef} className="w-full h-[220px] block" />
+                </div>
+
+                {/* Optional First-Launch API & Voice Setup (Zero Default Keys) */}
+                <div className="rounded-xl border border-sky-500/30 bg-[#050811] p-4 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-white">
+                        {lang === 'bn'
+                          ? 'প্রথম সেটআপ: আপনার নিজের API Key যোগ করুন (ঐচ্ছিক)'
+                          : 'First-Run Setup: Add Your Own API Keys (Optional)'}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        No default API keys are pre-installed. Add Gemini, Local PC (Ollama / LM Studio / Jan), Cloud API, and/or ElevenLabs Voice key now — or later in Settings.
+                      </div>
+                    </div>
+                    {setupSavedCount > 0 && (
+                      <span className="text-[11px] text-emerald-400 font-medium">
+                        {setupSavedCount} saved
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { id: 'gemini', label: 'Google Gemini (AI Studio)' },
+                      { id: 'freellmapi', label: 'FreeLLMAPI' },
+                      { id: 'ollama_local', label: 'Local Ollama' },
+                      { id: 'lm_studio', label: 'LM Studio' },
+                      { id: 'groq', label: 'Groq' },
+                      { id: 'openrouter', label: 'OpenRouter' },
+                      { id: 'auto', label: 'Auto-Detect' },
+                    ].map((chip) => (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => {
+                          setSetupProviderId(chip.id);
+                          const def = BUILT_IN_AI_PROVIDERS.find((p) => p.id === chip.id);
+                          if (
+                            def?.baseUrl &&
+                            (chip.id === 'ollama_local' || chip.id === 'lm_studio' || chip.id === 'freellmapi')
+                          ) {
+                            setSetupBaseUrl(def.baseUrl);
+                          } else if (chip.id !== 'custom') {
+                            setSetupBaseUrl('');
+                          }
+                          setSetupStatus({ kind: 'idle' });
+                        }}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                          setupProviderId === chip.id
+                            ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                            : 'border-white/10 bg-white/5 text-slate-300 hover:border-sky-500/40'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select
+                      value={setupProviderId}
+                      onChange={(e) => {
+                        const nid = e.target.value;
+                        setSetupProviderId(nid);
+                        const def = BUILT_IN_AI_PROVIDERS.find((p) => p.id === nid);
+                        if (
+                          def?.baseUrl &&
+                          (nid === 'ollama_local' || nid === 'lm_studio' || nid === 'jan_local' || nid === 'freellmapi' || nid === 'local_openai')
+                        ) {
+                          setSetupBaseUrl(def.baseUrl);
+                        } else if (nid !== 'custom') {
+                          setSetupBaseUrl('');
+                        }
+                        setSetupStatus({ kind: 'idle' });
+                      }}
+                      className="px-2.5 py-2 rounded-lg border border-white/15 bg-[#090B0F] text-xs text-white"
+                    >
+                      {BUILT_IN_AI_PROVIDERS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="password"
+                      value={setupApiKey}
+                      onChange={(e) => setSetupApiKey(e.target.value)}
+                      placeholder="API key (blank OK for Local PC)"
+                      className="px-2.5 py-2 rounded-lg border border-white/15 bg-[#090B0F] text-xs font-mono text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={setupStatus.kind === 'busy'}
+                      onClick={() => void handleSaveInitialApiKey()}
+                      className="px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-xs font-semibold text-white"
+                    >
+                      {setupStatus.kind === 'busy' ? 'Connecting...' : 'Add AI Key'}
+                    </button>
+                  </div>
+
+                  {(setupProviderId === 'custom' ||
+                    setupProviderId === 'ollama_local' ||
+                    setupProviderId === 'lm_studio' ||
+                    setupProviderId === 'jan_local' ||
+                    setupProviderId === 'freellmapi' ||
+                    setupProviderId === 'local_openai') && (
+                    <input
+                      type="text"
+                      value={setupBaseUrl}
+                      onChange={(e) => setSetupBaseUrl(e.target.value)}
+                      placeholder="Endpoint URL (e.g. http://localhost:11434 or http://localhost:1234/v1)"
+                      className="w-full px-2.5 py-2 rounded-lg border border-white/15 bg-[#090B0F] text-xs font-mono text-white"
+                    />
+                  )}
+
+                  {setupStatus.kind !== 'idle' && setupStatus.kind !== 'busy' && (
+                    <div
+                      className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                        setupStatus.kind === 'ok'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                          : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                      }`}
+                    >
+                      {setupStatus.text}
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-white/10">
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      ElevenLabs Voice API Key (Optional — realistic voice for Zara & team)
+                    </label>
+                    <input
+                      type="password"
+                      value={setupElevenLabsKey}
+                      onChange={(e) => setSetupElevenLabsKey(e.target.value)}
+                      placeholder="sk_... (leave empty for free voice)"
+                      className="w-full px-2.5 py-2 rounded-lg border border-white/15 bg-[#090B0F] text-xs font-mono text-white"
+                    />
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">

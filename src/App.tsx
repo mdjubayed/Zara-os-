@@ -84,6 +84,13 @@ import {
   updateTaskStatus,
   updateUserProfile,
 } from './lib/firestoreStore';
+import {
+  hydratePoolWithLegacySettings,
+  loadActiveApiKeyId,
+  loadApiKeyPool,
+  loadElevenLabsApiKey,
+  loadVoiceApiKeyPool,
+} from './lib/apiKeyPool';
 import { t } from './lib/i18n';
 import {
   speakMultiVoiceSequence,
@@ -579,6 +586,27 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const desktop = window.zaraDesktop;
+    if (!desktop?.isElectron) return;
+    void desktop.isOverDisplayOpen().then((isOpen) => {
+      setOverDisplayVisible(Boolean(isOpen));
+    });
+    return desktop.onOverDisplayChanged((isOpen) => {
+      setOverDisplayVisible(Boolean(isOpen));
+    });
+  }, []);
+
+  const applyOverDisplayVisibility = (next: boolean) => {
+    setOverDisplayVisible(next);
+    try {
+      localStorage.setItem('zara_over_display_v1', next ? 'true' : 'false');
+    } catch {}
+    if (window.zaraDesktop?.isElectron) {
+      void window.zaraDesktop.setOverDisplayVisible(next);
+    }
+  };
+
   // Startup Firestore connectivity probe + Auth listener
   useEffect(() => {
     void testConnection();
@@ -621,6 +649,28 @@ export default function App() {
               }
             }
           } catch {}
+          const guestPool = hydratePoolWithLegacySettings(
+            loadApiKeyPool(),
+            nextGuestProfile.settings
+          );
+          const guestActiveId = loadActiveApiKeyId() || nextGuestProfile.settings.activeApiKeyId || '';
+          const guestActive =
+            guestPool.find((k) => k.id === guestActiveId) || guestPool.find((k) => k.enabled);
+          const guestGemini = guestPool.find((k) => k.slot === 'gemini' && k.enabled && k.apiKey.trim());
+          const guestEleven = loadElevenLabsApiKey() || nextGuestProfile.settings.elevenLabsApiKey || '';
+          const guestVoicePool = loadVoiceApiKeyPool();
+          nextGuestProfile = {
+            ...nextGuestProfile,
+            settings: {
+              ...nextGuestProfile.settings,
+              aiApiKeys: guestPool,
+              activeApiKeyId: guestActive?.id || '',
+              geminiApiKey: guestGemini?.apiKey || nextGuestProfile.settings.geminiApiKey || '',
+              voiceApiKeys: guestVoicePool,
+              ...(guestEleven ? { elevenLabsApiKey: guestEleven } : {}),
+              ...(guestActive ? { activeAiProvider: guestActive.slot } : {}),
+            },
+          };
           setProfile(nextGuestProfile);
         }
         if (parsed.conversations) setConversations(parsed.conversations);
@@ -659,6 +709,31 @@ export default function App() {
               }
             }
           } catch {}
+          const hydratedPool = hydratePoolWithLegacySettings(
+            loadApiKeyPool(),
+            finalLoadedProfile.settings
+          );
+          const savedActiveId = loadActiveApiKeyId() || finalLoadedProfile.settings.activeApiKeyId || '';
+          const activeKeyEntry =
+            hydratedPool.find((k) => k.id === savedActiveId) ||
+            hydratedPool.find((k) => k.enabled);
+          const firstGeminiKey = hydratedPool.find(
+            (k) => k.slot === 'gemini' && k.enabled && k.apiKey.trim()
+          );
+          const localEleven = loadElevenLabsApiKey() || finalLoadedProfile.settings.elevenLabsApiKey || '';
+          const localVoicePool = loadVoiceApiKeyPool();
+          finalLoadedProfile = {
+            ...finalLoadedProfile,
+            settings: {
+              ...finalLoadedProfile.settings,
+              aiApiKeys: hydratedPool,
+              activeApiKeyId: activeKeyEntry?.id || '',
+              geminiApiKey: firstGeminiKey?.apiKey || finalLoadedProfile.settings.geminiApiKey || '',
+              voiceApiKeys: localVoicePool,
+              ...(localEleven ? { elevenLabsApiKey: localEleven } : {}),
+              ...(activeKeyEntry ? { activeAiProvider: activeKeyEntry.slot } : {}),
+            },
+          };
           setProfile(finalLoadedProfile);
 
           const [memList, taskList, fileList, siteList, bizList, pluginList, peopleList, convId] =
@@ -1050,6 +1125,9 @@ export default function App() {
     freeLlmApiKey: profile.settings.freeLlmApiKey,
     freeLlmEndpoint: profile.settings.freeLlmEndpoint,
     freeLlmModel: profile.settings.freeLlmModel,
+    geminiApiKey: profile.settings.geminiApiKey,
+    activeApiKeyId: profile.settings.activeApiKeyId,
+    aiApiKeys: profile.settings.aiApiKeys,
     activeAiProvider: profile.settings.activeAiProvider,
     autoFailover: profile.settings.autoFailover,
     imageApiProvider: profile.settings.imageApiProvider,
@@ -1062,14 +1140,21 @@ export default function App() {
     videoApiModel: profile.settings.videoApiModel,
   };
 
-  const activeEngineLabel =
-    profile.settings.activeAiProvider === 'ollama'
+  const activePoolEntry = profile.settings.aiApiKeys?.find(
+    (k) => k.id === profile.settings.activeApiKeyId && k.enabled
+  );
+
+  const activeEngineLabel = activePoolEntry
+    ? `${activePoolEntry.label} (${activePoolEntry.model || 'auto'})`
+    : profile.settings.activeAiProvider === 'ollama'
       ? `Ollama (${profile.settings.ollamaModel || 'auto'})`
       : profile.settings.activeAiProvider === 'omniroute'
         ? `OmniRoute (${profile.settings.omniRouteModel || 'auto'})`
         : profile.settings.activeAiProvider === 'freellm'
           ? `Custom API (${profile.settings.freeLlmModel || 'auto'})`
-          : 'Gemini (Server)';
+          : profile.settings.geminiApiKey
+            ? 'Gemini (Saved Key)'
+            : 'Gemini (Server)';
 
   const buildWorkspaceSummary = () => ({
     activeSection: section,
@@ -4033,19 +4118,13 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => {
-              const next = !overDisplayVisible;
-              setOverDisplayVisible(next);
-              try {
-                localStorage.setItem('zara_over_display_v1', next ? 'true' : 'false');
-              } catch {}
-            }}
+            onClick={() => applyOverDisplayVisibility(!overDisplayVisible)}
             className={`hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors ${
               overDisplayVisible
                 ? 'border-sky-500/40 bg-sky-500/15 text-sky-400'
                 : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 text-slate-400'
             }`}
-            title="Toggle floating Over-Display assistant orb & PiP window"
+            title="Toggle floating Over-Display orb over your entire PC desktop"
           >
             <PictureInPicture2 className="w-3.5 h-3.5" />
             <span>Over-Display</span>
@@ -5244,11 +5323,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  const next = !overDisplayVisible;
-                  setOverDisplayVisible(next);
-                  try {
-                    localStorage.setItem('zara_over_display_v1', next ? 'true' : 'false');
-                  } catch {}
+                  applyOverDisplayVisibility(!overDisplayVisible);
                   setAllScreensOpen(false);
                 }}
                 className="p-3.5 rounded-xl border border-sky-500/30 bg-sky-500/10 hover:border-sky-400 flex items-center gap-2.5 text-left text-xs font-medium text-sky-300 transition-colors"
@@ -5359,12 +5434,7 @@ export default function App() {
           })
         }
         visible={overDisplayVisible}
-        onToggleVisible={(next) => {
-          setOverDisplayVisible(next);
-          try {
-            localStorage.setItem('zara_over_display_v1', next ? 'true' : 'false');
-          } catch {}
-        }}
+        onToggleVisible={(next) => applyOverDisplayVisibility(next)}
         globalVoiceEnabled={globalVoiceEnabled}
         onToggleGlobalVoice={() => setGlobalVoiceEnabled((v) => !v)}
         liveConnected={liveConnected}

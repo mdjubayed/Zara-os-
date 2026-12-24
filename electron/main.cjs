@@ -1,4 +1,4 @@
-const { app, BrowserWindow, session, shell, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, session, shell, dialog } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const http = require('http');
@@ -6,8 +6,11 @@ const path = require('path');
 
 const PORT = Number(process.env.PORT || 3000);
 const APP_URL = `http://127.0.0.1:${PORT}`;
+const PRELOAD_PATH = path.join(__dirname, 'preload.cjs');
 let serverProc = null;
 let mainWindow = null;
+let overlayWindow = null;
+let isQuitting = false;
 
 function isLocalOrigin(origin) {
   return (
@@ -84,6 +87,115 @@ function startBackendServer() {
   });
 }
 
+function notifyOverlayState(isOpen) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('zara:over-display-changed', Boolean(isOpen));
+  }
+}
+
+function createOverlayWindow() {
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    return overlayWindow;
+  }
+
+  const display = screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const winW = 112;
+  const winH = 112;
+
+  overlayWindow = new BrowserWindow({
+    width: winW,
+    height: winH,
+    x: area.x + area.width - winW - 28,
+    y: area.y + area.height - winH - 36,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    show: false,
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+
+  // Stay above all Windows desktop apps, browsers, VS Code, etc.
+  overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+  overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+  overlayWindow.once('ready-to-show', () => {
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.showInactive();
+      overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+      notifyOverlayState(true);
+    }
+  });
+
+  overlayWindow.on('closed', () => {
+    overlayWindow = null;
+    notifyOverlayState(false);
+  });
+
+  void overlayWindow.loadURL(`${APP_URL}/?desktopOverlay=1`);
+  return overlayWindow;
+}
+
+function setOverDisplayVisible(visible) {
+  if (visible) {
+    const win = createOverlayWindow();
+    if (!win.isVisible()) {
+      win.showInactive();
+      win.setAlwaysOnTop(true, 'screen-saver');
+    }
+    notifyOverlayState(true);
+    return true;
+  }
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.hide();
+  }
+  notifyOverlayState(false);
+  return false;
+}
+
+function registerDesktopIpc() {
+  ipcMain.handle('zara:over-display-status', () => {
+    return Boolean(overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible());
+  });
+
+  ipcMain.handle('zara:over-display-set', (_event, visible) => {
+    return setOverDisplayVisible(Boolean(visible));
+  });
+
+  ipcMain.handle('zara:over-display-toggle', () => {
+    const open = Boolean(overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible());
+    return setOverDisplayVisible(!open);
+  });
+
+  ipcMain.on('zara:open-main', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow();
+      return;
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+
+  ipcMain.on('zara:overlay-drag-by', (_event, dx, dy) => {
+    if (!overlayWindow || overlayWindow.isDestroyed()) return;
+    const [x, y] = overlayWindow.getPosition();
+    overlayWindow.setPosition(Math.round(x + dx), Math.round(y + dy), false);
+  });
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -95,6 +207,7 @@ function createWindow() {
     autoHideMenuBar: true,
     icon: path.resolve(__dirname, '../public/pwa-512x512.png'),
     webPreferences: {
+      preload: PRELOAD_PATH,
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
@@ -125,10 +238,15 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    if (!isQuitting && overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.close();
+      overlayWindow = null;
+    }
   });
 }
 
 app.whenReady().then(async () => {
+  registerDesktopIpc();
   try {
     const alreadyUp = await checkHealthOnce();
     if (!alreadyUp) {
@@ -158,7 +276,15 @@ function stopBackend() {
   }
 }
 
-app.on('before-quit', stopBackend);
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.destroy();
+    overlayWindow = null;
+  }
+  stopBackend();
+});
+
 app.on('window-all-closed', () => {
   stopBackend();
   if (process.platform !== 'darwin') {
