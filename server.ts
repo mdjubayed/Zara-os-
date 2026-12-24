@@ -60,17 +60,6 @@ async function startServer() {
   });
 
   wss.on('connection', async (clientWs: WebSocket, _req: http.IncomingMessage, url: URL) => {
-    if (!hasConfiguredGeminiKey()) {
-      clientWs.send(
-        JSON.stringify({
-          type: 'error',
-          message: 'GEMINI_API_KEY is not configured in environment secrets.',
-        })
-      );
-      clientWs.close();
-      return;
-    }
-
     const requestedVoice = url.searchParams.get('voice') || 'Kore';
     const langCode = url.searchParams.get('lang') === 'bn' ? 'bn' : 'en';
     const lang = langCode === 'bn' ? 'Bengali and English' : 'English and Bengali';
@@ -111,124 +100,180 @@ async function startServer() {
       personalityNote = ' Speak in a composed, articulate gentlemanly male tone.';
     }
 
+    let userGeminiKey = '';
     let session: Awaited<ReturnType<ReturnType<typeof getLiveAiClient>['live']['connect']>> | null = null;
+    let sessionStarted = false;
+    const pendingFrames: Array<{ audio?: string; video?: string; text?: string }> = [];
 
-    try {
-      const liveAi = getLiveAiClient();
-      session = await liveAi.live.connect({
-        model: 'gemini-4-live',
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+    const connectLiveSession = async (overrideKey?: string) => {
+      if (sessionStarted) return;
+      sessionStarted = true;
+      const effectiveKey = (overrideKey || '').trim();
+      if (!hasConfiguredGeminiKey(effectiveKey)) {
+        if (clientWs.readyState === clientWs.OPEN) {
+          clientWs.send(
+            JSON.stringify({
+              type: 'error',
+              message: 'Add a Google Gemini API key in Settings → AI Engine to use real-time Live Voice.',
+            })
+          );
+          clientWs.close();
+        }
+        return;
+      }
+
+      try {
+        const liveAi = getLiveAiClient(effectiveKey || undefined);
+        session = await liveAi.live.connect({
+          model: 'gemini-4-live',
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            tools: [{ functionDeclarations: LIVE_FUNCTION_DECLARATIONS }],
+            systemInstruction: `You are ${persona} inside Zara OS (alongside Zara, Jarvis, Friday, Venom, and Ultron).${personalityNote} Respond naturally, warmly, and concisely in ${lang} matching whatever language the user speaks. ONLY invoke tools (clear_chat_history, manage_workspace_data, pc_bridge_action, navigate_app, click_ui_control, update_app_setting, scan_and_remember_person, switch_persona) when the user explicitly commands that exact action—never trigger random UI clicks or scans during normal conversation. Never fabricate tool successes.`,
           },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          tools: [{ functionDeclarations: LIVE_FUNCTION_DECLARATIONS }],
-          systemInstruction: `You are ${persona} inside Zara OS (alongside Zara, Jarvis, Friday, Venom, and Ultron).${personalityNote} Respond naturally, warmly, and concisely in ${lang} matching whatever language the user speaks. ONLY invoke tools (clear_chat_history, manage_workspace_data, pc_bridge_action, navigate_app, click_ui_control, update_app_setting, scan_and_remember_person, switch_persona) when the user explicitly commands that exact action—never trigger random UI clicks or scans during normal conversation. Never fabricate tool successes.`,
-        },
-        callbacks: {
-          onopen: () => {
-            if (clientWs.readyState === clientWs.OPEN) {
-              clientWs.send(JSON.stringify({ type: 'ready' }));
-            }
-          },
-          onmessage: async (message: LiveServerMessage) => {
-            if (clientWs.readyState !== clientWs.OPEN) return;
-            const content = message.serverContent;
-            if (content?.inputTranscription?.text) {
-              clientWs.send(
-                JSON.stringify({ type: 'input_transcript', text: content.inputTranscription.text })
-              );
-            }
-            if (content?.outputTranscription?.text) {
-              clientWs.send(
-                JSON.stringify({ type: 'output_transcript', text: content.outputTranscription.text })
-              );
-            }
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                clientWs.send(JSON.stringify({ type: 'audio', data: part.inlineData.data }));
+          callbacks: {
+            onopen: () => {
+              if (clientWs.readyState === clientWs.OPEN) {
+                clientWs.send(JSON.stringify({ type: 'ready' }));
               }
-            }
-            if (content?.interrupted) {
-              clientWs.send(JSON.stringify({ type: 'interrupted' }));
-            }
-            if (content?.turnComplete) {
-              clientWs.send(JSON.stringify({ type: 'turn_complete' }));
-            }
-
-            const fnCalls = message.toolCall?.functionCalls;
-            if (fnCalls && fnCalls.length > 0 && session) {
-              const actions: ActionArtifact[] = [];
-              const agentTrace: AgentTraceItem[] = [];
-              const functionResponses: Array<{
-                id?: string;
-                name?: string;
-                response: Record<string, unknown>;
-              }> = [];
-
-              for (const call of fnCalls) {
-                const name = call.name || '';
-                const args = (call.args ?? {}) as Record<string, unknown>;
-                const result = await processZaraToolCall({
-                  name,
-                  args,
-                  body: { message: '', language: langCode },
-                  actions,
-                  agentTrace,
-                  useCustomForSubAgent: false,
-                  skipSubAgentExec: true,
-                });
-                functionResponses.push({
-                  id: call.id,
-                  name,
-                  response: result,
-                });
+            },
+            onmessage: async (message: LiveServerMessage) => {
+              if (clientWs.readyState !== clientWs.OPEN) return;
+              const content = message.serverContent;
+              if (content?.inputTranscription?.text) {
+                clientWs.send(
+                  JSON.stringify({ type: 'input_transcript', text: content.inputTranscription.text })
+                );
+              }
+              if (content?.outputTranscription?.text) {
+                clientWs.send(
+                  JSON.stringify({ type: 'output_transcript', text: content.outputTranscription.text })
+                );
+              }
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  clientWs.send(JSON.stringify({ type: 'audio', data: part.inlineData.data }));
+                }
+              }
+              if (content?.interrupted) {
+                clientWs.send(JSON.stringify({ type: 'interrupted' }));
+              }
+              if (content?.turnComplete) {
+                clientWs.send(JSON.stringify({ type: 'turn_complete' }));
               }
 
-              if (actions.length > 0 || agentTrace.length > 0) {
-                clientWs.send(JSON.stringify({ type: 'actions', actions, agentTrace }));
+              const fnCalls = message.toolCall?.functionCalls;
+              if (fnCalls && fnCalls.length > 0 && session) {
+                const actions: ActionArtifact[] = [];
+                const agentTrace: AgentTraceItem[] = [];
+                const functionResponses: Array<{
+                  id?: string;
+                  name?: string;
+                  response: Record<string, unknown>;
+                }> = [];
+
+                for (const call of fnCalls) {
+                  const name = call.name || '';
+                  const args = (call.args ?? {}) as Record<string, unknown>;
+                  const result = await processZaraToolCall({
+                    name,
+                    args,
+                    body: { message: '', language: langCode },
+                    actions,
+                    agentTrace,
+                    useCustomForSubAgent: false,
+                    skipSubAgentExec: true,
+                  });
+                  functionResponses.push({
+                    id: call.id,
+                    name,
+                    response: result,
+                  });
+                }
+
+                if (actions.length > 0 || agentTrace.length > 0) {
+                  clientWs.send(JSON.stringify({ type: 'actions', actions, agentTrace }));
+                }
+                try {
+                  session.sendToolResponse({ functionResponses });
+                } catch {
+                  // ignore if session closing
+                }
               }
-              try {
-                session.sendToolResponse({ functionResponses });
-              } catch {
-                // ignore if session closing
+            },
+            onerror: (err: unknown) => {
+              if (clientWs.readyState === clientWs.OPEN) {
+                clientWs.send(
+                  JSON.stringify({
+                    type: 'error',
+                    message: err instanceof Error ? err.message : 'Live session error',
+                  })
+                );
               }
-            }
+            },
           },
-          onerror: (err: unknown) => {
-            if (clientWs.readyState === clientWs.OPEN) {
-              clientWs.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: err instanceof Error ? err.message : 'Live session error',
-                })
-              );
+        });
+        while (pendingFrames.length > 0 && session) {
+          const frame = pendingFrames.shift()!;
+          try {
+            if (frame.audio) {
+              session.sendRealtimeInput({
+                audio: { data: frame.audio, mimeType: 'audio/pcm;rate=16000' },
+              });
+            } else if (frame.video) {
+              session.sendRealtimeInput({
+                video: { data: frame.video, mimeType: 'image/jpeg' },
+              });
+            } else if (frame.text) {
+              session.sendRealtimeInput({ text: frame.text });
             }
-          },
-        },
-      });
-    } catch (err) {
-      clientWs.send(
-        JSON.stringify({
-          type: 'error',
-          message: err instanceof Error ? err.message : 'Failed to connect Live API',
-        })
-      );
-      clientWs.close();
-      return;
-    }
+          } catch {
+            // ignore
+          }
+        }
+      } catch (err) {
+        if (clientWs.readyState === clientWs.OPEN) {
+          clientWs.send(
+            JSON.stringify({
+              type: 'error',
+              message: err instanceof Error ? err.message : 'Failed to connect Live API',
+            })
+          );
+          clientWs.close();
+        }
+      }
+    };
+
+    const authFallbackTimer = setTimeout(() => {
+      if (!sessionStarted) {
+        void connectLiveSession(userGeminiKey);
+      }
+    }, hasConfiguredGeminiKey() ? 350 : 2500);
 
     clientWs.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
-      if (!session) return;
       try {
         const msg = JSON.parse(raw.toString()) as {
           type?: string;
+          geminiApiKey?: string;
           audio?: string;
           video?: string;
           text?: string;
         };
+        if (msg.type === 'auth') {
+          clearTimeout(authFallbackTimer);
+          userGeminiKey = typeof msg.geminiApiKey === 'string' ? msg.geminiApiKey.trim() : '';
+          void connectLiveSession(userGeminiKey);
+          return;
+        }
+        if (!session) {
+          if (pendingFrames.length < 25) pendingFrames.push(msg);
+          return;
+        }
         if (msg.audio) {
           session.sendRealtimeInput({
             audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
@@ -246,6 +291,7 @@ async function startServer() {
     });
 
     clientWs.on('close', () => {
+      clearTimeout(authFallbackTimer);
       try {
         session?.close();
       } catch {

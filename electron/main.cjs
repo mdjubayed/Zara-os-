@@ -7,6 +7,7 @@ const path = require('path');
 const PORT = Number(process.env.PORT || 3000);
 const APP_URL = `http://127.0.0.1:${PORT}`;
 const PRELOAD_PATH = path.join(__dirname, 'preload.cjs');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 let serverProc = null;
 let mainWindow = null;
 let overlayWindow = null;

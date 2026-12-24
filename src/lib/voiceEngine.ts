@@ -1,5 +1,9 @@
 import { PERSONAS } from '../config/personas';
-import { getEnabledVoiceApiKeys } from './apiKeyPool';
+import {
+  getEnabledGeminiApiKeys,
+  getEnabledOpenAiTtsKeys,
+  getEnabledVoiceApiKeys,
+} from './apiKeyPool';
 import type { PersonaId, VoiceMood } from '../types/maya';
 
 const FEMALE_NAME_HINTS = [
@@ -185,73 +189,158 @@ export function routeNodeThroughPersonaDsp(
   personaId: PersonaId,
   voiceMood: VoiceMood = 'assistant',
   destination: AudioNode = ctx.destination,
-  preShiftedOnServer = false
+  mode: 'studio' | 'raw-fallback' = 'studio'
 ): () => void {
-  // Server-mastered studio fallback audio is already pitch, formant, EQ, and persona-processed.
-  // Passing it cleanly avoids double comb-filtering, distortion, or pitch drift.
-  if (preShiftedOnServer) {
+  const cleanups: Array<() => void> = [];
+
+  // Studio neural voices (ElevenLabs, Gemini, OpenAI, or ffmpeg-mastered audio)
+  // are already human-pitched and cleanly voiced. Apply ONLY subtle transparent EQ
+  // so we never introduce distortion, buzzing, chipmunk pitch, or comb artifacts.
+  if (mode === 'studio') {
     if ((personaId === 'maya' || personaId === 'friday') && voiceMood === 'girlfriend') {
-      source.playbackRate.value = 0.98;
+      source.playbackRate.value = 0.99;
     } else if ((personaId === 'maya' || personaId === 'friday') && voiceMood === 'friend') {
-      source.playbackRate.value = 1.03;
+      source.playbackRate.value = 1.02;
     } else {
       source.playbackRate.value = 1.0;
     }
-    const cleanGain = ctx.createGain();
-    cleanGain.gain.value = 1.0;
-    source.connect(cleanGain);
-    cleanGain.connect(destination);
+
+    if (personaId === 'venom') {
+      const warmBass = ctx.createBiquadFilter();
+      warmBass.type = 'lowshelf';
+      warmBass.frequency.value = 140;
+      warmBass.gain.value = 3.2;
+
+      const smoothTop = ctx.createBiquadFilter();
+      smoothTop.type = 'lowpass';
+      smoothTop.frequency.value = 6500;
+
+      source.connect(warmBass);
+      warmBass.connect(smoothTop);
+      smoothTop.connect(destination);
+      cleanups.push(() => {
+        try {
+          smoothTop.disconnect();
+        } catch {
+          // ignore
+        }
+      });
+    } else if (personaId === 'ultron') {
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 140;
+
+      const presence = ctx.createBiquadFilter();
+      presence.type = 'peaking';
+      presence.frequency.value = 2100;
+      presence.Q.value = 1.2;
+      presence.gain.value = 2.0;
+
+      source.connect(hp);
+      hp.connect(presence);
+      presence.connect(destination);
+      cleanups.push(() => {
+        try {
+          presence.disconnect();
+        } catch {
+          // ignore
+        }
+      });
+    } else if (personaId === 'jarvis') {
+      const warmChest = ctx.createBiquadFilter();
+      warmChest.type = 'peaking';
+      warmChest.frequency.value = 190;
+      warmChest.Q.value = 0.9;
+      warmChest.gain.value = 1.8;
+
+      const clarity = ctx.createBiquadFilter();
+      clarity.type = 'peaking';
+      clarity.frequency.value = 2600;
+      clarity.Q.value = 1.0;
+      clarity.gain.value = 1.2;
+
+      source.connect(warmChest);
+      warmChest.connect(clarity);
+      clarity.connect(destination);
+      cleanups.push(() => {
+        try {
+          clarity.disconnect();
+        } catch {
+          // ignore
+        }
+      });
+    } else if (personaId === 'friday') {
+      const bright = ctx.createBiquadFilter();
+      bright.type = 'highshelf';
+      bright.frequency.value = 3400;
+      bright.gain.value = 1.4;
+
+      source.connect(bright);
+      bright.connect(destination);
+      cleanups.push(() => {
+        try {
+          bright.disconnect();
+        } catch {
+          // ignore
+        }
+      });
+    } else {
+      // Zara (maya) / custom — clean, warm, silk-like natural playback
+      const cleanGain = ctx.createGain();
+      cleanGain.gain.value = 1.0;
+      source.connect(cleanGain);
+      cleanGain.connect(destination);
+      cleanups.push(() => {
+        try {
+          cleanGain.disconnect();
+        } catch {
+          // ignore
+        }
+      });
+    }
+
     return () => {
-      try {
-        cleanGain.disconnect();
-      } catch {
-        // ignore
-      }
+      for (const fn of cleanups) fn();
     };
   }
 
-  const cleanups: Array<() => void> = [];
-
+  // Raw unshifted fallback MP3 (e.g. Windows desktop .exe without ffmpeg or API key).
+  // Shape cleanly WITHOUT heavy distortion so voices stay clear and pleasant.
   if (personaId === 'venom') {
-    // Deep, heavy, dark, dual-layered symbiote bass ("গম্ভীর")
-    if (!preShiftedOnServer) {
-      if ('detune' in source) source.detune.value = -360;
-      source.playbackRate.value = 0.93;
-    } else {
-      source.playbackRate.value = 0.98;
-    }
+    if ('detune' in source) source.detune.value = -420;
+    source.playbackRate.value = 0.94;
 
     const mainLowShelf = ctx.createBiquadFilter();
     mainLowShelf.type = 'lowshelf';
     mainLowShelf.frequency.value = 140;
-    mainLowShelf.gain.value = 8.5;
+    mainLowShelf.gain.value = 5.0;
 
     const mainLowPass = ctx.createBiquadFilter();
     mainLowPass.type = 'lowpass';
-    mainLowPass.frequency.value = 3200;
+    mainLowPass.frequency.value = 3400;
 
     const mainGain = ctx.createGain();
-    mainGain.gain.value = 0.92;
+    mainGain.gain.value = 0.95;
 
     source.connect(mainLowShelf);
     mainLowShelf.connect(mainLowPass);
     mainLowPass.connect(mainGain);
     mainGain.connect(destination);
 
-    // Symbiote secondary growl resonance layer (17ms doubled bass texture)
+    // Subtle secondary chest-resonance doubling (clean, no harsh clipping)
     const growlDelay = ctx.createDelay(0.05);
-    growlDelay.delayTime.value = 0.017;
+    growlDelay.delayTime.value = 0.013;
 
     const growlFilter = ctx.createBiquadFilter();
     growlFilter.type = 'lowpass';
-    growlFilter.frequency.value = 620;
+    growlFilter.frequency.value = 520;
 
     const growlShape = ctx.createWaveShaper();
-    growlShape.curve = makeDistortionCurve(14);
+    growlShape.curve = makeDistortionCurve(3);
     growlShape.oversample = '2x';
 
     const growlGain = ctx.createGain();
-    growlGain.gain.value = 0.36;
+    growlGain.gain.value = 0.12;
 
     source.connect(growlDelay);
     growlDelay.connect(growlFilter);
@@ -268,54 +357,41 @@ export function routeNodeThroughPersonaDsp(
       }
     });
   } else if (personaId === 'ultron') {
-    // Cold, metallic, mechanistic robotic commander ("মেকানিক্যাল")
-    if (!preShiftedOnServer) {
-      if ('detune' in source) source.detune.value = -210;
-      source.playbackRate.value = 0.98;
-    }
+    if ('detune' in source) source.detune.value = -290;
+    source.playbackRate.value = 0.98;
 
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
-    hp.frequency.value = 175;
+    hp.frequency.value = 140;
 
     const midPeak = ctx.createBiquadFilter();
     midPeak.type = 'peaking';
     midPeak.frequency.value = 1850;
-    midPeak.Q.value = 1.4;
-    midPeak.gain.value = 4.5;
+    midPeak.Q.value = 1.2;
+    midPeak.gain.value = 2.6;
 
     const dryGain = ctx.createGain();
-    dryGain.gain.value = 0.72;
+    dryGain.gain.value = 0.86;
 
     source.connect(hp);
     hp.connect(midPeak);
     midPeak.connect(dryGain);
     dryGain.connect(destination);
 
-    // Metallic comb filter branch (cybernetic machine timbre)
+    // Subtle cybernetic sheen (clean and intelligible)
     const combDelay = ctx.createDelay(0.05);
-    combDelay.delayTime.value = 0.0072;
+    combDelay.delayTime.value = 0.0068;
 
     const combFeedback = ctx.createGain();
-    combFeedback.gain.value = 0.54;
+    combFeedback.gain.value = 0.28;
 
     const combBand = ctx.createBiquadFilter();
     combBand.type = 'bandpass';
-    combBand.frequency.value = 1650;
-    combBand.Q.value = 1.2;
+    combBand.frequency.value = 1750;
+    combBand.Q.value = 1.1;
 
     const combOutGain = ctx.createGain();
-    combOutGain.gain.value = 0.42;
-
-    // Subtle 58Hz robotic ring-tremolo on comb resonance
-    const modOsc = ctx.createOscillator();
-    modOsc.type = 'sine';
-    modOsc.frequency.value = 58;
-    const modDepth = ctx.createGain();
-    modDepth.gain.value = 0.14;
-    modOsc.connect(modDepth);
-    modDepth.connect(combOutGain.gain);
-    modOsc.start();
+    combOutGain.gain.value = 0.16;
 
     source.connect(combDelay);
     combDelay.connect(combFeedback);
@@ -326,8 +402,6 @@ export function routeNodeThroughPersonaDsp(
 
     cleanups.push(() => {
       try {
-        modOsc.stop();
-        modOsc.disconnect();
         dryGain.disconnect();
         combOutGain.disconnect();
       } catch {
@@ -335,91 +409,83 @@ export function routeNodeThroughPersonaDsp(
       }
     });
   } else if (personaId === 'jarvis') {
-    // Composed, articulate gentlemanly male baritone
-    if (!preShiftedOnServer) {
-      if ('detune' in source) source.detune.value = -95;
-      source.playbackRate.value = 0.99;
-    }
+    if ('detune' in source) source.detune.value = -320;
+    source.playbackRate.value = 0.97;
 
     const warmChest = ctx.createBiquadFilter();
     warmChest.type = 'peaking';
-    warmChest.frequency.value = 190;
+    warmChest.frequency.value = 180;
     warmChest.Q.value = 1.0;
     warmChest.gain.value = 3.2;
 
-    const clarity = ctx.createBiquadFilter();
-    clarity.type = 'peaking';
-    clarity.frequency.value = 2400;
-    clarity.Q.value = 1.0;
-    clarity.gain.value = 2.0;
+    const smoothTop = ctx.createBiquadFilter();
+    smoothTop.type = 'lowpass';
+    smoothTop.frequency.value = 5600;
 
     source.connect(warmChest);
-    warmChest.connect(clarity);
-    clarity.connect(destination);
+    warmChest.connect(smoothTop);
+    smoothTop.connect(destination);
 
     cleanups.push(() => {
       try {
-        clarity.disconnect();
+        smoothTop.disconnect();
       } catch {
         // ignore
       }
     });
   } else if (personaId === 'friday') {
-    // Distinct Female Voice #2 — noticeably brighter, crisper, lighter than Zara
-    if ('detune' in source) {
-      source.detune.value = preShiftedOnServer
-        ? voiceMood === 'girlfriend' ? 85 : 65
-        : voiceMood === 'girlfriend' ? 145 : 125;
-    }
-    source.playbackRate.value = voiceMood === 'girlfriend' ? 1.01 : 1.03;
+    if ('detune' in source) source.detune.value = 0;
+    source.playbackRate.value = voiceMood === 'girlfriend' ? 0.99 : 1.02;
 
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
-    hp.frequency.value = 145;
+    hp.frequency.value = 115;
 
-    const brightPresence = ctx.createBiquadFilter();
-    brightPresence.type = 'peaking';
-    brightPresence.frequency.value = 3100;
-    brightPresence.Q.value = 1.1;
-    brightPresence.gain.value = 4.0;
+    const smoothPresence = ctx.createBiquadFilter();
+    smoothPresence.type = 'lowpass';
+    smoothPresence.frequency.value = 7800;
 
     source.connect(hp);
-    hp.connect(brightPresence);
-    brightPresence.connect(destination);
+    hp.connect(smoothPresence);
+    smoothPresence.connect(destination);
 
     cleanups.push(() => {
       try {
-        brightPresence.disconnect();
+        smoothPresence.disconnect();
       } catch {
         // ignore
       }
     });
   } else {
-    // Zara (maya) / custom — Female Voice #1 (Natural Warm & Expressive)
+    // Zara (maya) / custom — soften shrill ~262Hz Google Translate Bengali reader tone cleanly
     if ('detune' in source) {
-      source.detune.value = preShiftedOnServer
-        ? 0
-        : voiceMood === 'girlfriend' ? 20 : voiceMood === 'friend' ? 10 : 0;
+      source.detune.value = voiceMood === 'girlfriend' ? -45 : -25;
     }
-    source.playbackRate.value = preShiftedOnServer ? 1.0 : voiceMood === 'girlfriend' ? 0.97 : 1.0;
+    source.playbackRate.value = voiceMood === 'girlfriend' ? 0.96 : 0.99;
 
     const warmLow = ctx.createBiquadFilter();
     warmLow.type = 'lowshelf';
-    warmLow.frequency.value = 220;
-    warmLow.gain.value = 2.2;
+    warmLow.frequency.value = 210;
+    warmLow.gain.value = 2.4;
 
-    const silkHigh = ctx.createBiquadFilter();
-    silkHigh.type = 'highshelf';
-    silkHigh.frequency.value = 3600;
-    silkHigh.gain.value = 2.0;
+    const tameHarsh = ctx.createBiquadFilter();
+    tameHarsh.type = 'peaking';
+    tameHarsh.frequency.value = 3200;
+    tameHarsh.Q.value = 1.0;
+    tameHarsh.gain.value = -2.2;
+
+    const smoothTop = ctx.createBiquadFilter();
+    smoothTop.type = 'lowpass';
+    smoothTop.frequency.value = 7200;
 
     source.connect(warmLow);
-    warmLow.connect(silkHigh);
-    silkHigh.connect(destination);
+    warmLow.connect(tameHarsh);
+    tameHarsh.connect(smoothTop);
+    smoothTop.connect(destination);
 
     cleanups.push(() => {
       try {
-        silkHigh.disconnect();
+        smoothTop.disconnect();
       } catch {
         // ignore
       }
@@ -509,25 +575,24 @@ export function pickBrowserVoiceForPersona(
 
   if (personaId === 'maya' || personaId === 'custom') {
     const picked = pickFemaleVoice(false);
-    // Boost pitch higher if the selected voice isn't confirmed female so it always reads clearly feminine
-    const pitch = picked.confirmedFemale ? 1.12 : isBn ? 1.38 : 1.28;
-    const rate = isBn ? 0.96 : 0.99;
+    const pitch = picked.confirmedFemale ? 1.02 : 1.12;
+    const rate = isBn ? 0.97 : 0.99;
     return { voice: picked.voice, pitch, rate };
   }
 
   if (personaId === 'friday') {
     const picked = pickFemaleVoice(true);
-    const pitch = picked.confirmedFemale ? 1.24 : isBn ? 1.46 : 1.36;
-    const rate = isBn ? 1.03 : 1.05;
+    const pitch = picked.confirmedFemale ? 1.08 : 1.18;
+    const rate = isBn ? 1.01 : 1.03;
     return { voice: picked.voice, pitch, rate };
   }
 
   const maleCurve =
     personaId === 'venom'
-      ? { pitch: 0.60, rate: 0.87 }
+      ? { pitch: 0.72, rate: 0.9 }
       : personaId === 'ultron'
-        ? { pitch: 0.72, rate: 1.06 }
-        : { pitch: 0.84, rate: 0.95 };
+        ? { pitch: 0.8, rate: 1.0 }
+        : { pitch: 0.88, rate: 0.96 };
 
   if (isBn && langMatches.length === 0) {
     return { voice: null, pitch: maleCurve.pitch, rate: maleCurve.rate };
@@ -624,15 +689,18 @@ export async function speakWithPersonaVoice(params: {
   };
 
   const elevenLabsApiKeys = getEnabledVoiceApiKeys(params.elevenLabsApiKey);
-  const hasCustomElevenLabs = elevenLabsApiKeys.length > 0;
-  const skipServerTts = !hasCustomElevenLabs && Date.now() < serverTtsCooldownUntil;
+  const geminiApiKeys = getEnabledGeminiApiKeys();
+  const openAiTtsKeys = getEnabledOpenAiTtsKeys();
+  const hasCustomTtsKey =
+    elevenLabsApiKeys.length > 0 || geminiApiKeys.length > 0 || openAiTtsKeys.length > 0;
+  const skipServerTts = !hasCustomTtsKey && Date.now() < serverTtsCooldownUntil;
 
   if (!skipServerTts) {
     try {
       let res: Response | null = null;
       try {
         const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 13000);
+        const timeoutId = window.setTimeout(() => controller.abort(), 14000);
         res = await fetch('/api/ai/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -643,6 +711,8 @@ export async function speakWithPersonaVoice(params: {
             voiceMood: mood,
             elevenLabsApiKey: elevenLabsApiKeys[0] || params.elevenLabsApiKey,
             elevenLabsApiKeys,
+            geminiApiKeys,
+            openAiTtsKeys,
           }),
           signal: controller.signal,
         }).finally(() => window.clearTimeout(timeoutId));
@@ -650,7 +720,7 @@ export async function speakWithPersonaVoice(params: {
         res = null;
       }
 
-      // Fast direct neural MP3 retry if primary TTS timed out or errored (never fail silently or return error)
+      // Fast direct neural MP3 retry if primary TTS timed out or errored
       if ((!res || !res.ok) && myGen === speechGenId) {
         try {
           const retryCtrl = new AbortController();
@@ -678,7 +748,7 @@ export async function speakWithPersonaVoice(params: {
       }
 
       if (!res || res.status === 502 || res.status === 500) {
-        if (!hasCustomElevenLabs) {
+        if (!hasCustomTtsKey) {
           serverTtsCooldownUntil = Date.now() + 15 * 1000;
         }
       }
@@ -690,12 +760,15 @@ export async function speakWithPersonaVoice(params: {
           voiceUsed?: string;
           gender?: string;
           provider?: string;
+          dspApplied?: boolean;
         };
         if (data.audioBase64) {
-          const preShifted = data.provider === 'neural-fallback';
-          console.info(
-            `[Zara Voice] persona=${params.personaId} provider=${data.provider || 'server'} voice=${data.voiceUsed || targetVoice} gender=${data.gender || 'auto'}`
-          );
+          const isStudioProcessed =
+            data.dspApplied === true ||
+            data.provider === 'elevenlabs' ||
+            data.provider === 'gemini' ||
+            data.provider === 'openai';
+          const dspMode: 'studio' | 'raw-fallback' = isStudioProcessed ? 'studio' : 'raw-fallback';
           const ctx = getSharedAudioContext();
           if (ctx) {
             try {
@@ -720,7 +793,7 @@ export async function speakWithPersonaVoice(params: {
                 params.personaId,
                 mood,
                 ctx.destination,
-                preShifted
+                dspMode
               );
               activeBufferSource = src;
               activeCleanupFn = cleanupDsp;
@@ -740,20 +813,12 @@ export async function speakWithPersonaVoice(params: {
           }
 
           const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
-          if (!preShifted) {
-            if (params.personaId === 'venom') {
-              (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = false;
-              audio.playbackRate = 0.84;
-            } else if (params.personaId === 'ultron') {
-              (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = false;
-              audio.playbackRate = 0.92;
-            } else if (params.personaId === 'friday') {
-              (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = false;
-              audio.playbackRate = 1.07;
-            } else if (params.personaId === 'jarvis') {
-              (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = false;
-              audio.playbackRate = 0.95;
-            }
+          if (!isStudioProcessed) {
+            const el = audio as HTMLAudioElement & { preservesPitch?: boolean };
+            el.preservesPitch = false;
+            if (params.personaId === 'venom') audio.playbackRate = 0.86;
+            else if (params.personaId === 'ultron') audio.playbackRate = 0.92;
+            else if (params.personaId === 'jarvis') audio.playbackRate = 0.93;
           }
           if (params.audioRef) {
             params.audioRef.current = audio;
@@ -765,7 +830,7 @@ export async function speakWithPersonaVoice(params: {
         }
       }
     } catch {
-      if (!hasCustomElevenLabs) {
+      if (!hasCustomTtsKey) {
         serverTtsCooldownUntil = Date.now() + 15 * 1000;
       }
     }
@@ -798,15 +863,15 @@ export async function speakWithPersonaVoice(params: {
     let rate = picked.rate;
     if (params.personaId === 'maya' || params.personaId === 'friday') {
       if (mood === 'girlfriend') {
-        pitch = params.personaId === 'maya' ? 1.18 : 1.32;
-        rate = params.personaId === 'maya' ? 0.94 : 1.01;
+        pitch = params.personaId === 'maya' ? 1.02 : 1.08;
+        rate = params.personaId === 'maya' ? 0.95 : 1.0;
       } else if (mood === 'friend') {
-        pitch = params.personaId === 'maya' ? 1.14 : 1.28;
-        rate = 1.05;
+        pitch = params.personaId === 'maya' ? 1.04 : 1.1;
+        rate = 1.03;
       }
     }
-    utter.pitch = Math.max(0.5, Math.min(1.6, pitch));
-    utter.rate = Math.max(0.75, Math.min(1.3, rate));
+    utter.pitch = Math.max(0.65, Math.min(1.25, pitch));
+    utter.rate = Math.max(0.8, Math.min(1.2, rate));
     utter.onend = finishOnce;
     utter.onerror = finishOnce;
 

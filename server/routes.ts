@@ -3125,7 +3125,53 @@ router.post('/ai/transcribe', async (req, res) => {
   }
 });
 
-let geminiTtsCooldownUntil = 0;
+const geminiTtsKeyCooldown = new Map<string, number>();
+
+function wrapPcm16ToWavBase64(dataB64: string, mimeType: string): { audioBase64: string; mimeType: string } {
+  if (!/audio\/(l16|pcm)|codec=pcm/i.test(mimeType)) {
+    return { audioBase64: dataB64, mimeType: mimeType || 'audio/wav' };
+  }
+  const rateMatch = /rate=(\d+)/i.exec(mimeType);
+  const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+  const pcmBuf = Buffer.from(dataB64, 'base64');
+  const wavHeader = Buffer.alloc(44);
+  wavHeader.write('RIFF', 0);
+  wavHeader.writeUInt32LE(36 + pcmBuf.length, 4);
+  wavHeader.write('WAVE', 8);
+  wavHeader.write('fmt ', 12);
+  wavHeader.writeUInt32LE(16, 16);
+  wavHeader.writeUInt16LE(1, 20);
+  wavHeader.writeUInt16LE(1, 22);
+  wavHeader.writeUInt32LE(sampleRate, 24);
+  wavHeader.writeUInt32LE(sampleRate * 2, 28);
+  wavHeader.writeUInt16LE(2, 32);
+  wavHeader.writeUInt16LE(16, 34);
+  wavHeader.write('data', 36);
+  wavHeader.writeUInt32LE(pcmBuf.length, 40);
+  return {
+    audioBase64: Buffer.concat([wavHeader, pcmBuf]).toString('base64'),
+    mimeType: 'audio/wav',
+  };
+}
+
+function stripId3Tags(buf: Buffer): Buffer {
+  let start = 0;
+  let end = buf.length;
+  // Strip ID3v2 header
+  if (end - start >= 10 && buf.subarray(start, start + 3).toString('ascii') === 'ID3') {
+    const size =
+      ((buf[start + 6] & 0x7f) << 21) |
+      ((buf[start + 7] & 0x7f) << 14) |
+      ((buf[start + 8] & 0x7f) << 7) |
+      (buf[start + 9] & 0x7f);
+    start = Math.min(end, start + 10 + size);
+  }
+  // Strip ID3v1 footer
+  if (end - start >= 128 && buf.subarray(end - 128, end - 125).toString('ascii') === 'TAG') {
+    end -= 128;
+  }
+  return buf.subarray(start, end);
+}
 
 function splitTextForTts(input: string, maxLen = 160): string[] {
   const cleaned = input.replace(/\s+/g, ' ').trim();
@@ -3179,7 +3225,7 @@ async function fetchGoogleFemaleTtsBuffer(text: string, lang: string): Promise<B
       if (!r.ok) {
         throw new Error(`Neural fallback TTS failed (${r.status})`);
       }
-      return Buffer.from(await r.arrayBuffer());
+      return stripId3Tags(Buffer.from(await r.arrayBuffer()));
     })
   );
   return Buffer.concat(buffers);
@@ -3215,7 +3261,14 @@ async function synthesizeNeuralFallbackTts(
   cleanText: string,
   normalizedPersonaId: string | undefined,
   hasBengali: boolean
-): Promise<{ audioBase64: string; mimeType: string; voiceUsed: string; gender: 'female' | 'male'; provider: string }> {
+): Promise<{
+  audioBase64: string;
+  mimeType: string;
+  voiceUsed: string;
+  gender: 'female' | 'male';
+  provider: string;
+  dspApplied: boolean;
+}> {
   const isMalePersona =
     normalizedPersonaId === 'jarvis' ||
     normalizedPersonaId === 'venom' ||
@@ -3231,36 +3284,39 @@ async function synthesizeNeuralFallbackTts(
   const rawMp3 = await fetchGoogleFemaleTtsBuffer(cleanText.slice(0, 750), tl);
 
   // Studio-grade rubberband pitch + formant shaping & clean single-stream MP3 re-encode
-  // eliminates squeaky 262-281Hz Bengali reader tone and raw concat glitches.
-  let filterChain = 'highpass=f=120,equalizer=f=3600:t=h:w=1000:g=1.6,lowpass=f=9500';
+  // eliminates squeaky 262Hz Bengali reader tone and raw concat glitches.
+  let filterChain = 'highpass=f=100,equalizer=f=3200:t=h:w=900:g=-1.2,lowpass=f=8500';
   if (normalizedPersonaId === 'venom') {
     filterChain = hasBengali
-      ? 'rubberband=pitch=0.38:tempo=0.95:formant=shifted:pitchq=quality,equalizer=f=110:t=h:w=80:g=6.5,lowpass=f=4500'
-      : 'rubberband=pitch=0.50:tempo=0.95:formant=shifted:pitchq=quality,equalizer=f=110:t=h:w=80:g=6.5,lowpass=f=4500';
+      ? 'rubberband=pitch=0.43:tempo=0.95:formant=shifted:pitchq=quality,equalizer=f=115:t=h:w=90:g=4.5,lowpass=f=4800'
+      : 'rubberband=pitch=0.56:tempo=0.95:formant=shifted:pitchq=quality,equalizer=f=115:t=h:w=90:g=4.5,lowpass=f=4800';
   } else if (normalizedPersonaId === 'ultron') {
     filterChain = hasBengali
-      ? 'rubberband=pitch=0.46:formant=shifted:pitchq=quality,flanger=delay=2:depth=2:regen=35:speed=1.5,equalizer=f=1800:t=h:w=600:g=4.0'
-      : 'rubberband=pitch=0.58:formant=shifted:pitchq=quality,flanger=delay=2:depth=2:regen=35:speed=1.5,equalizer=f=1800:t=h:w=600:g=4.0';
+      ? 'rubberband=pitch=0.50:formant=shifted:pitchq=quality,flanger=delay=1.5:depth=1.0:regen=20:speed=0.9,equalizer=f=1800:t=h:w=600:g=2.5,lowpass=f=6800'
+      : 'rubberband=pitch=0.62:formant=shifted:pitchq=quality,flanger=delay=1.5:depth=1.0:regen=20:speed=0.9,equalizer=f=1800:t=h:w=600:g=2.5,lowpass=f=6800';
   } else if (normalizedPersonaId === 'jarvis') {
     filterChain = hasBengali
-      ? 'rubberband=pitch=0.49:formant=shifted:pitchq=quality,highpass=f=70,equalizer=f=180:t=h:w=120:g=4.0,lowpass=f=6800'
-      : 'rubberband=pitch=0.62:formant=shifted:pitchq=quality,highpass=f=70,equalizer=f=180:t=h:w=120:g=4.0,lowpass=f=6800';
+      ? 'rubberband=pitch=0.51:formant=shifted:pitchq=quality,highpass=f=75,equalizer=f=180:t=h:w=120:g=3.2,lowpass=f=6800'
+      : 'rubberband=pitch=0.64:formant=shifted:pitchq=quality,highpass=f=75,equalizer=f=180:t=h:w=120:g=3.2,lowpass=f=6800';
   } else if (normalizedPersonaId === 'friday') {
     filterChain = hasBengali
-      ? 'rubberband=pitch=1.06:formant=preserved:pitchq=quality,highpass=f=145,equalizer=f=3400:t=h:w=900:g=2.5,lowpass=f=10000'
-      : 'rubberband=pitch=1.10:formant=preserved:pitchq=quality,highpass=f=125,equalizer=f=3200:t=h:w=900:g=2.2,lowpass=f=10000';
+      ? 'rubberband=pitch=1.01:formant=preserved:pitchq=quality,highpass=f=125,equalizer=f=3200:t=h:w=900:g=1.4,lowpass=f=9500'
+      : 'rubberband=pitch=1.04:formant=preserved:pitchq=quality,highpass=f=120,equalizer=f=3100:t=h:w=900:g=1.6,lowpass=f=9800';
   } else {
-    // Zara (maya) / custom — unmistakably natural, clear female voice (no pitch-down, no bass boost)
+    // Zara (maya) / custom — warm, smooth, natural female tone
     filterChain = hasBengali
-      ? 'highpass=f=120,equalizer=f=3600:t=h:w=1000:g=1.6,lowpass=f=9500'
-      : 'rubberband=pitch=1.04:formant=preserved:pitchq=quality,highpass=f=110,equalizer=f=3500:t=h:w=1000:g=1.5,lowpass=f=9500';
+      ? 'rubberband=pitch=0.96:formant=preserved:pitchq=quality,highpass=f=95,equalizer=f=3400:t=h:w=1000:g=-1.2,lowpass=f=8800'
+      : 'rubberband=pitch=1.01:formant=preserved:pitchq=quality,highpass=f=95,equalizer=f=3400:t=h:w=1000:g=1.0,lowpass=f=9500';
   }
 
   let audioBuf = rawMp3;
+  let dspApplied = false;
   try {
     audioBuf = await shiftMp3WithFfmpeg(rawMp3, filterChain);
+    dspApplied = true;
   } catch {
-    // Keep original MP3 buffer if ffmpeg unavailable
+    // On Windows desktop builds without ffmpeg installed, client Web Audio applies clean DSP instead
+    dspApplied = false;
   }
 
   const personaTag =
@@ -3277,19 +3333,32 @@ async function synthesizeNeuralFallbackTts(
   return {
     audioBase64: audioBuf.toString('base64'),
     mimeType: 'audio/mpeg',
-    voiceUsed: `${tl}-${personaTag}-studio`,
+    voiceUsed: `${tl}-${personaTag}-${dspApplied ? 'studio' : 'raw'}`,
     gender: isMalePersona ? 'male' : 'female',
     provider: 'neural-fallback',
+    dspApplied,
   };
 }
 
 router.post('/ai/tts', async (req, res) => {
   try {
-    const { text, voice, elevenLabsApiKey, elevenLabsApiKeys, personaId, voiceMood, forceNeuralFallback } = req.body as {
+    const {
+      text,
+      voice,
+      elevenLabsApiKey,
+      elevenLabsApiKeys,
+      geminiApiKeys,
+      openAiTtsKeys,
+      personaId,
+      voiceMood,
+      forceNeuralFallback,
+    } = req.body as {
       text: string;
       voice?: string;
       elevenLabsApiKey?: string;
       elevenLabsApiKeys?: string[];
+      geminiApiKeys?: string[];
+      openAiTtsKeys?: Array<{ apiKey: string; baseUrl?: string }>;
       personaId?: string;
       voiceMood?: 'assistant' | 'girlfriend' | 'friend';
       forceNeuralFallback?: boolean;
@@ -3309,6 +3378,16 @@ router.post('/ai/tts', async (req, res) => {
         ]
           .map((k) => (typeof k === 'string' ? k.trim() : ''))
           .filter(Boolean)
+      )
+    );
+    const geminiKeyPool = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(geminiApiKeys) ? geminiApiKeys : []),
+          process.env.GEMINI_API_KEY || '',
+        ]
+          .map((k) => cleanPastedApiKey(typeof k === 'string' ? k : ''))
+          .filter((k) => k && k !== 'MY_GEMINI_API_KEY' && k.length > 10)
       )
     );
     const hasBengali = /[\u0980-\u09FF]/.test(cleanText);
@@ -3375,6 +3454,7 @@ router.post('/ai/tts', async (req, res) => {
               voiceUsed: chosenVoice,
               gender: expectedGender,
               provider: 'elevenlabs',
+              dspApplied: true,
             });
             return;
           }
@@ -3385,122 +3465,201 @@ router.post('/ai/tts', async (req, res) => {
       }
     }
 
-    if (!forceNeuralFallback && hasConfiguredGeminiKey() && Date.now() >= geminiTtsCooldownUntil) {
-      try {
-        const audioAi = getAudioAiClient();
+    if (!forceNeuralFallback && geminiKeyPool.length > 0) {
+      let stylePrompt = 'Warm, clear, natural female personal assistant voice';
+      if (normalizedPersonaId === 'venom' || chosenVoice === 'Fenrir') {
+        stylePrompt =
+          'Deep, heavy, serious, resonant commanding male voice with clear articulation';
+      } else if (normalizedPersonaId === 'ultron' || chosenVoice === 'Puck') {
+        stylePrompt =
+          'Cold, calculated, composed, crisp metallic male AI commander voice with clean diction';
+      } else if (normalizedPersonaId === 'jarvis' || chosenVoice === 'Charon') {
+        stylePrompt =
+          'Composed, refined, articulate, calm gentlemanly British-style male systems architect baritone voice';
+      } else if (normalizedPersonaId === 'friday' || chosenVoice === 'Zephyr') {
+        stylePrompt =
+          voiceMood === 'girlfriend'
+            ? 'Bright, crisp young female voice, deeply affectionate, loving, emotional girlfriend with cute playful jealousy'
+            : voiceMood === 'friend'
+              ? 'Bright, lively, upbeat female best-friend voice, distinct from Zara'
+              : 'Bright, crisp, energetic tactical female AI assistant voice, distinct from Zara';
+      } else {
+        stylePrompt =
+          voiceMood === 'girlfriend'
+            ? 'Warm, soft, deeply romantic, affectionate and emotional female girlfriend voice with loving intimacy and gentle playful jealousy'
+            : voiceMood === 'friend'
+              ? 'Warm, cheerful, relaxed female best-friend voice'
+              : 'Warm, poised, expressive female personal AI assistant voice';
+      }
 
-        let stylePrompt = 'Warm, clear, natural female personal assistant voice';
-        if (normalizedPersonaId === 'venom' || chosenVoice === 'Fenrir') {
-          stylePrompt =
-            'Extremely deep, heavy, dark, serious ("গম্ভীর"), gravelly ominous male monster-enforcer voice with slow resonant bass';
-        } else if (normalizedPersonaId === 'ultron' || chosenVoice === 'Puck') {
-          stylePrompt =
-            'Cold, calculated, metallic, robotic, mechanistic ("মেকানিক্যাল") male AI war-machine voice with crisp detached cadence';
-        } else if (normalizedPersonaId === 'jarvis' || chosenVoice === 'Charon') {
-          stylePrompt =
-            'Composed, refined, articulate, calm gentlemanly British-style male systems architect baritone voice';
-        } else if (normalizedPersonaId === 'friday' || chosenVoice === 'Zephyr') {
-          stylePrompt =
-            voiceMood === 'girlfriend'
-              ? 'Bright, higher-register young female voice, noticeably crisper than Zara, deeply affectionate, loving, emotional girlfriend with cute playful jealousy'
-              : voiceMood === 'friend'
-                ? 'Bright, lively, upbeat higher-register female best-friend voice, distinct from Zara'
-                : 'Bright, crisp, energetic higher-register tactical female AI assistant voice, distinct from Zara';
-        } else {
-          stylePrompt =
-            voiceMood === 'girlfriend'
-              ? 'Warm, soft, deeply romantic, affectionate and emotional female girlfriend voice with loving intimacy and gentle playful jealousy'
-              : voiceMood === 'friend'
-                ? 'Warm, cheerful, relaxed female best-friend voice'
-                : 'Warm, poised, expressive female personal AI assistant voice';
-        }
+      const geminiTtsModels = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] as const;
 
-        const geminiTtsModels = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] as const;
+      for (const gKey of geminiKeyPool) {
+        const keyTag = gKey.slice(0, 12);
+        const coolUntil = geminiTtsKeyCooldown.get(keyTag) || 0;
+        if (Date.now() < coolUntil) continue;
+
         let lastTtsErr: unknown = null;
+        try {
+          const isEnvKey = Boolean(process.env.GEMINI_API_KEY && gKey === process.env.GEMINI_API_KEY.trim());
+          const audioAi = getAudioAiClient(isEnvKey ? undefined : gKey);
 
-        for (const ttsModel of geminiTtsModels) {
-          try {
-            const interaction = await Promise.race([
-              audioAi.interactions.create({
-                model: ttsModel,
-                input: [
+          for (const ttsModel of geminiTtsModels) {
+            try {
+              const interaction = await Promise.race([
+                audioAi.interactions.create({
+                  model: ttsModel,
+                  input: [
+                    {
+                      type: 'text',
+                      text: cleanText,
+                      annotations: [
+                        {
+                          type: 'speech_metadata',
+                          style: stylePrompt,
+                        },
+                      ],
+                    },
+                  ],
+                  response_format: { type: 'audio' },
+                  generation_config: {
+                    speech_config: [{ language: speechLang, voice: chosenVoice }],
+                  },
+                  store: false,
+                }),
+                new Promise<never>((_, reject) =>
+                  setTimeout(() => reject(new Error(`Gemini TTS timeout (${ttsModel})`)), 10000)
+                ),
+              ]);
+
+              const audio = interaction.output_audio;
+              if (audio?.data) {
+                const wrapped = wrapPcm16ToWavBase64(audio.data, audio.mime_type || 'audio/wav');
+                res.json({
+                  audioBase64: wrapped.audioBase64,
+                  mimeType: wrapped.mimeType,
+                  voiceUsed: chosenVoice,
+                  gender: expectedGender,
+                  provider: 'gemini',
+                  dspApplied: true,
+                });
+                return;
+              }
+            } catch (modelErr) {
+              lastTtsErr = modelErr;
+              const errStr = modelErr instanceof Error ? modelErr.message : String(modelErr);
+              if (/per day|daily|15h|retry in \d+h|401|403/i.test(errStr)) {
+                break;
+              }
+            }
+          }
+
+          // Pure REST generateContent fallback for standard AI Studio Gemini API keys (critical for installed .exe!)
+          const restRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(gKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [
                   {
-                    type: 'text',
-                    text: cleanText,
-                    annotations: [
-                      {
-                        type: 'speech_metadata',
-                        style: stylePrompt,
-                      },
-                    ],
+                    role: 'user',
+                    parts: [{ text: `Read aloud naturally (${stylePrompt}): ${cleanText}` }],
                   },
                 ],
-                response_format: { type: 'audio' },
-                generation_config: {
-                  speech_config: [{ language: speechLang, voice: chosenVoice }],
+                generationConfig: {
+                  responseModalities: ['AUDIO'],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: chosenVoice },
+                    },
+                  },
                 },
-                store: false,
               }),
-              new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error(`Gemini TTS timeout (${ttsModel})`)), 10000)
-              ),
-            ]);
-
-            const audio = interaction.output_audio;
-            if (audio?.data) {
-              let outBase64 = audio.data;
-              let outMime = audio.mime_type || 'audio/wav';
-              // Wrap raw PCM16 (audio/L16) into standard WAV container so Web Audio & <audio> play cleanly
-              if (/audio\/l16|codec=pcm/i.test(outMime)) {
-                const rateMatch = /rate=(\d+)/i.exec(outMime);
-                const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-                const pcmBuf = Buffer.from(outBase64, 'base64');
-                const wavHeader = Buffer.alloc(44);
-                wavHeader.write('RIFF', 0);
-                wavHeader.writeUInt32LE(36 + pcmBuf.length, 4);
-                wavHeader.write('WAVE', 8);
-                wavHeader.write('fmt ', 12);
-                wavHeader.writeUInt32LE(16, 16);
-                wavHeader.writeUInt16LE(1, 20); // PCM
-                wavHeader.writeUInt16LE(1, 22); // mono
-                wavHeader.writeUInt32LE(sampleRate, 24);
-                wavHeader.writeUInt32LE(sampleRate * 2, 28);
-                wavHeader.writeUInt16LE(2, 32);
-                wavHeader.writeUInt16LE(16, 34);
-                wavHeader.write('data', 36);
-                wavHeader.writeUInt32LE(pcmBuf.length, 40);
-                outBase64 = Buffer.concat([wavHeader, pcmBuf]).toString('base64');
-                outMime = 'audio/wav';
-              }
+              signal: AbortSignal.timeout(11000),
+            }
+          );
+          if (restRes.ok) {
+            const restJson = (await restRes.json()) as {
+              candidates?: Array<{
+                content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
+              }>;
+            };
+            const inline = restJson.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData;
+            if (inline?.data) {
+              const wrapped = wrapPcm16ToWavBase64(inline.data, inline.mimeType || 'audio/L16;codec=pcm;rate=24000');
               res.json({
-                audioBase64: outBase64,
-                mimeType: outMime,
+                audioBase64: wrapped.audioBase64,
+                mimeType: wrapped.mimeType,
                 voiceUsed: chosenVoice,
                 gender: expectedGender,
                 provider: 'gemini',
+                dspApplied: true,
               });
               return;
             }
-          } catch (modelErr) {
-            lastTtsErr = modelErr;
-            const errStr = modelErr instanceof Error ? modelErr.message : String(modelErr);
-            if (/per day|daily|15h|retry in \d+h/i.test(errStr)) {
-              break;
-            }
+          } else {
+            const errTxt = await restRes.text().catch(() => '');
+            lastTtsErr = new Error(`Gemini REST TTS (${restRes.status}): ${errTxt.slice(0, 140)}`);
           }
+
+          if (lastTtsErr) throw lastTtsErr;
+        } catch (geminiErr) {
+          const msg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
+          const isDailyLimit = /per day|daily|15h|retry in \d+h/i.test(msg);
+          geminiTtsKeyCooldown.set(keyTag, Date.now() + (isDailyLimit ? 60 * 60 * 1000 : 30 * 1000));
         }
-        if (lastTtsErr) {
-          throw lastTtsErr;
-        }
-      } catch (geminiErr) {
-        const msg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-        const isDailyLimit = /per day|daily|15h|retry in \d+h/i.test(msg);
-        geminiTtsCooldownUntil = Date.now() + (isDailyLimit ? 60 * 60 * 1000 : 45 * 1000);
-        // Fall through immediately to verified neural MP3 fallback below
       }
     }
 
-    // Verified cross-platform MP3 fallback (100% female for Zara/Friday/custom, ffmpeg-shifted male for Jarvis/Venom/Ultron)
+    // Optional OpenAI HD Neural TTS if user has an OpenAI key in their AI API Keys Pool
+    if (!forceNeuralFallback && Array.isArray(openAiTtsKeys) && openAiTtsKeys.length > 0) {
+      const openAiVoiceMap: Record<string, string> = {
+        maya: 'nova',
+        friday: 'shimmer',
+        jarvis: 'fable',
+        venom: 'onyx',
+        ultron: 'echo',
+        custom: 'nova',
+      };
+      const oaiVoice = openAiVoiceMap[normalizedPersonaId || 'maya'] || 'nova';
+      for (const entry of openAiTtsKeys) {
+        const key = cleanPastedApiKey(entry?.apiKey);
+        if (!key) continue;
+        try {
+          const oaiRes = await fetch('https://api.openai.com/v1/audio/speech', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${key}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              model: 'gpt-4o-mini-tts',
+              voice: oaiVoice,
+              input: cleanText.slice(0, 1000),
+              response_format: 'mp3',
+            }),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (oaiRes.ok) {
+            const arr = await oaiRes.arrayBuffer();
+            res.json({
+              audioBase64: Buffer.from(arr).toString('base64'),
+              mimeType: 'audio/mpeg',
+              voiceUsed: `openai-${oaiVoice}`,
+              gender: expectedGender,
+              provider: 'openai',
+              dspApplied: true,
+            });
+            return;
+          }
+        } catch {
+          // Silently continue
+        }
+      }
+    }
+
+    // Verified cross-platform MP3 fallback (ID3-stripped clean concat; ffmpeg if available, else clean client DSP)
     const fallbackAudio = await synthesizeNeuralFallbackTts(cleanText, normalizedPersonaId, hasBengali);
     res.json(fallbackAudio);
   } catch (err) {

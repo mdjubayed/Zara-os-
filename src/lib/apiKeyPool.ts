@@ -81,6 +81,34 @@ export function getEnabledVoiceApiKeys(fallbackKey?: string): string[] {
   return Array.from(new Set(keys));
 }
 
+export function getEnabledGeminiApiKeys(fallbackKey?: string): string[] {
+  const pool = loadApiKeyPool();
+  const keys = pool
+    .filter((k) => k.enabled && k.slot === 'gemini' && k.apiKey.trim())
+    .map((k) => k.apiKey.trim());
+  const cleanFallback = (fallbackKey || '').trim();
+  if (cleanFallback && !keys.includes(cleanFallback)) {
+    keys.push(cleanFallback);
+  }
+  return Array.from(new Set(keys));
+}
+
+export function getEnabledOpenAiTtsKeys(): Array<{ apiKey: string; baseUrl: string }> {
+  const pool = loadApiKeyPool();
+  const seen = new Set<string>();
+  const out: Array<{ apiKey: string; baseUrl: string }> = [];
+  for (const k of pool) {
+    if (!k.enabled || !k.apiKey.trim()) continue;
+    const url = (k.baseUrl || '').toLowerCase();
+    if (!url.includes('api.openai.com')) continue;
+    const cleanKey = k.apiKey.trim();
+    if (seen.has(cleanKey)) continue;
+    seen.add(cleanKey);
+    out.push({ apiKey: cleanKey, baseUrl: k.baseUrl.trim() });
+  }
+  return out;
+}
+
 export function loadApiKeyPool(): SavedAiApiKey[] {
   try {
     const raw = localStorage.getItem(POOL_STORAGE_KEY);

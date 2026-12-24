@@ -85,6 +85,7 @@ import {
   updateUserProfile,
 } from './lib/firestoreStore';
 import {
+  getEnabledGeminiApiKeys,
   hydratePoolWithLegacySettings,
   loadActiveApiKeyId,
   loadApiKeyPool,
@@ -3156,6 +3157,12 @@ export default function App() {
     });
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/live?${qs.toString()}`);
     liveWsRef.current = ws;
+
+    ws.onopen = () => {
+      if (liveWsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
+      const geminiKeys = getEnabledGeminiApiKeys(profile.settings.geminiApiKey);
+      ws.send(JSON.stringify({ type: 'auth', geminiApiKey: geminiKeys[0] || '' }));
+    };
 
     let outBuf = '';
     let inBuf = '';
