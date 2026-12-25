@@ -33,6 +33,7 @@ interface FloatingOverDisplayOrbProps {
   onToggleLiveSession: () => void;
   isSpeechListening: boolean;
   globalSpeakingName: string | null;
+  onStopSpeaking?: () => void;
   liveSpeechInterim: string;
   liveTranscript: string;
   globalLastReply: string;
@@ -75,6 +76,7 @@ export const FloatingOverDisplayOrb: React.FC<FloatingOverDisplayOrbProps> = ({
   onToggleLiveSession,
   isSpeechListening,
   globalSpeakingName,
+  onStopSpeaking,
   liveSpeechInterim,
   liveTranscript,
   globalLastReply,
@@ -517,6 +519,16 @@ export const FloatingOverDisplayOrb: React.FC<FloatingOverDisplayOrbProps> = ({
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
+                {globalSpeakingName && onStopSpeaking && (
+                  <button
+                    type="button"
+                    onClick={onStopSpeaking}
+                    className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold animate-pulse"
+                    title={lang === 'bn' ? 'কথা বলা থামাও' : 'Stop speaking'}
+                  >
+                    {lang === 'bn' ? 'থামাও' : 'STOP'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

@@ -136,30 +136,48 @@ export const ConnectivityAndCommsView: React.FC<ConnectivityProps> = ({
               type="text"
               value={draftRecipient}
               onChange={(e) => setDraftRecipient(e.target.value)}
-              placeholder="Recipient name or client role..."
+              placeholder="Recipient name, email, or phone (e.g., 8801XXXXXXXXX)"
               className="px-3 py-2 rounded-xl border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-sm"
             />
             <input
               type="text"
               value={draftTopic}
               onChange={(e) => setDraftTopic(e.target.value)}
-              placeholder="Purpose (e.g., Payment reminder, Meeting confirmation)"
+              placeholder="Message or purpose (e.g., Payment reminder, Meeting)"
               className="px-3 py-2 rounded-xl border border-black/10 dark:border-white/10 bg-slate-50 dark:bg-[#050811] text-sm"
             />
           </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              onQuickChatPrompt(
-                `Draft a polite ${lang === 'bn' ? 'Bengali' : 'English'} WhatsApp and email message for ${draftRecipient || 'a client'} regarding: ${draftTopic || 'project update'}.`
-              )
-            }
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
-          >
-            <Send className="w-3.5 h-3.5" />
-            Generate Draft in Chat
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onQuickChatPrompt(
+                  `Draft a polite ${lang === 'bn' ? 'Bengali' : 'English'} WhatsApp and email message for ${draftRecipient || 'a client'} regarding: ${draftTopic || 'project update'}.`
+                )
+              }
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
+            >
+              <Send className="w-3.5 h-3.5" />
+              Generate Draft in Chat
+            </button>
+            <a
+              href={`https://wa.me/${draftRecipient.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(draftTopic || 'Hello!')}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              Open in WhatsApp
+            </a>
+            <a
+              href={`mailto:${draftRecipient.includes('@') ? draftRecipient.trim() : ''}?subject=${encodeURIComponent(draftTopic || 'Hello')}&body=${encodeURIComponent(draftTopic || '')}`}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-black/10 dark:border-white/15 hover:bg-white/10 text-xs font-medium"
+            >
+              <Send className="w-3.5 h-3.5" />
+              Open Email App
+            </a>
+          </div>
         </div>
 
         <div className="rounded-2xl border border-black/10 dark:border-sky-500/20 bg-white dark:bg-[#0A101F] p-5 space-y-2">

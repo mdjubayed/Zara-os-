@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
+  AlertTriangle,
   Bot,
   Box,
   Briefcase,
   Clapperboard,
   Cpu,
+  Eye,
   FileSpreadsheet,
   Film,
   Globe,
@@ -24,6 +26,7 @@ import {
   Monitor,
   Moon,
   Network,
+  OctagonX,
   PenTool,
   PhoneOff,
   PictureInPicture2,
@@ -32,6 +35,7 @@ import {
   Power,
   Radio,
   ScanFace,
+  ScrollText,
   Settings,
   ShieldCheck,
   Sun,
@@ -96,8 +100,35 @@ import { t } from './lib/i18n';
 import {
   speakMultiVoiceSequence,
   speakWithPersonaVoice,
+  stopAllPersonaVoice,
   unlockAudioPlayback,
 } from './lib/voiceEngine';
+import {
+  createAuditEntry,
+  loadAuditLog,
+  saveAuditLog,
+  type AuditCategory,
+  type AuditLogEntry,
+  type AuditStatus,
+} from './lib/auditLog';
+import {
+  loadReminders,
+  loadSmartHomeDevices,
+  saveReminders,
+  saveSmartHomeDevices,
+  getTodayKey,
+  getLastBriefingDate,
+  markBriefingDoneToday,
+  buildMorningBriefingText,
+  type GoalPlanRun,
+  type ScheduledReminder,
+  type SmartHomeDevice,
+} from './lib/commandData';
+import { useProactiveAlerts } from './hooks/useProactiveAlerts';
+import {
+  CommandCenterDrawer,
+  type CommandCenterTab,
+} from './components/CommandCenterDrawer';
 import type {
   AgentSpecialty,
   AgentTaskItem,
@@ -321,6 +352,38 @@ export default function App() {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [whiteboardOpen, setWhiteboardOpen] = useState(false);
   const [pcControlOpen, setPcControlOpen] = useState(false);
+  const [commandCenterOpen, setCommandCenterOpen] = useState(false);
+  const [commandCenterTab, setCommandCenterTab] = useState<CommandCenterTab>('log');
+  const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>(() => loadAuditLog());
+  const [reminders, setReminders] = useState<ScheduledReminder[]>(() => loadReminders());
+  const [smartDevices, setSmartDevices] = useState<SmartHomeDevice[]>(() => loadSmartHomeDevices());
+  const [goalRun, setGoalRun] = useState<GoalPlanRun | null>(null);
+  const [goalRunning, setGoalRunning] = useState(false);
+  const goalStopRef = useRef(false);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const emergencyStopRef = useRef<() => void>(() => {});
+  const [emergencyToast, setEmergencyToast] = useState('');
+
+  const logAudit = (
+    category: AuditCategory,
+    status: AuditStatus,
+    action: string,
+    detail: string
+  ) => {
+    const entry = createAuditEntry({
+      category,
+      status,
+      actor: activePersonaNameRef.current || profile.activePersona,
+      action,
+      detail,
+    });
+    setAuditEntries((prev) => {
+      const next = [entry, ...prev].slice(0, 500);
+      saveAuditLog(next);
+      return next;
+    });
+  };
+
   const [overDisplayVisible, setOverDisplayVisible] = useState<boolean>(() => {
     try {
       return localStorage.getItem('zara_over_display_v1') !== 'false';
@@ -339,6 +402,20 @@ export default function App() {
   }>({ tab: 'image-studio', subTab: 'generate', nonce: 0 });
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [powerState, setPowerState] = useState<PowerState>('booting');
+  const { health: systemHealth, alerts: proactiveAlerts, dismissAlert: dismissProactiveAlert } =
+    useProactiveAlerts({
+      enabled: powerState === 'online',
+      onNewAlert: (alert) => {
+        logAudit('alert', alert.severity === 'critical' ? 'error' : 'info', alert.title, alert.detail);
+        if (alert.severity === 'critical' && !profile.settings.incognitoMode) {
+          void speakGlobalReply(
+            profile.language === 'bn'
+              ? `সতর্কতা: ${alert.title}। ${alert.detail}`
+              : `Alert: ${alert.title}. ${alert.detail}`
+          );
+        }
+      },
+    });
   const [bootToast, setBootToast] = useState<{
     headline: string;
     detail: string;
@@ -1215,7 +1292,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(1500),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -1224,11 +1301,13 @@ export default function App() {
         screenshotBase64?: string;
       };
       if (!res.ok || data.ok === false) {
+        logAudit('pc', 'error', `PC: ${payload.action}`, data.error || data.output || `HTTP ${res.status}`);
         return {
           ok: false,
           output: data.error || data.output || `PC Bridge error (${res.status})`,
         };
       }
+      logAudit('pc', 'ok', `PC: ${payload.action}`, String(payload.cmd || payload.content || 'OK').slice(0, 140));
       return {
         ok: true,
         output: data.screenshotBase64
@@ -1236,7 +1315,37 @@ export default function App() {
           : (data.output || `Executed "${payload.action}" on your PC.`).slice(0, 600),
       };
     } catch {
-      // Seamless browser-native automation when local desktop host isn't started yet
+      // Auto-fallback to Zara OS Desktop's built-in local PC engine (no .bat or Python needed inside .exe!)
+      try {
+        const builtInRes = await fetch('/api/pc/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(22000),
+        });
+        const builtInData = (await builtInRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          output?: string;
+          error?: string;
+          desktopLocalDisabled?: boolean;
+        };
+        if (builtInRes.ok && builtInData.ok) {
+          return {
+            ok: true,
+            output: (builtInData.output || `Executed "${payload.action}" directly on your PC.`).slice(0, 900),
+          };
+        }
+        if (!builtInData.desktopLocalDisabled && builtInData.error) {
+          return {
+            ok: false,
+            output: builtInData.error,
+          };
+        }
+      } catch {
+        // Fall through to browser-native helpers when running in cloud web preview
+      }
+
+      // Seamless browser-native automation when running in cloud browser without desktop host
       if (payload.action === 'screen_size') {
         return {
           ok: true,
@@ -1282,7 +1391,7 @@ export default function App() {
       }
       return {
         ok: false,
-        output: 'Desktop Host (127.0.0.1:3847) not active yet. Click Desktop Control → Download Zara-OS-Assistant.bat (zero extra software).',
+        output: 'Desktop Host not active in this web browser tab. Use the installed Zara OS Desktop .exe OR start Zara-OS-Assistant.bat.',
       };
     }
   };
@@ -1595,7 +1704,7 @@ export default function App() {
         });
         const traceEntry: AgentTraceStep = {
           agent: 'coder',
-          action: pcRes.ok ? `Python PC: ${actionName}` : `PC Bridge Offline (${actionName})`,
+          action: pcRes.ok ? `Desktop PC: ${actionName}` : `PC Action Failed (${actionName})`,
           detail: pcRes.output.slice(0, 140),
           timestamp: new Date().toLocaleTimeString(),
         };
@@ -2659,9 +2768,13 @@ export default function App() {
     }
 
     try {
+      chatAbortRef.current?.abort();
+      const abortCtrl = new AbortController();
+      chatAbortRef.current = abortCtrl;
       const res = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: abortCtrl.signal,
         body: JSON.stringify({
           message: aiRequestText,
           imageBase64: image?.base64,
@@ -2723,7 +2836,68 @@ export default function App() {
       const didClearChat = (data.actions ?? []).some(
         (a) => a.type === 'clear_chat' || (a.type === 'manage_data' && a.payload.targetType === 'all_workspace')
       );
-      const actionResults = await applyServerActions(data.actions ?? [], text);
+      let actionResults = await applyServerActions(data.actions ?? [], text);
+
+      // Direct visible multi-window PC fallback when user explicitly asks to open apps/URLs
+      // but the AI model failed to emit any tool call.
+      if ((data.actions ?? []).length === 0 && actionResults.length === 0) {
+        const lowerMsg = text.toLowerCase();
+        const wantsOpen =
+          /(খুল|খুলে|চালু কর|ওপেন|open|launch|start|run)/i.test(text);
+        const multiTargets: Array<{ action: string; cmd?: string; label: string }> = [];
+        if (wantsOpen) {
+          if (/\b(notepad|নোটপ্যাড)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'notepad', label: 'Notepad' });
+          }
+          if (/\b(calc|calculator|ক্যালকুলেটর)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'calc', label: 'Calculator' });
+          }
+          if (/\b(chrome|ক্রোম)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'chrome', label: 'Chrome' });
+          }
+          if (/\b(edge|msedge|এজ)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'edge', label: 'Microsoft Edge' });
+          }
+          if (/\b(explorer|file manager|ফাইল ম্যানেজার|ফোল্ডার)\b/i.test(lowerMsg) && !/\bcreate|বানাও|তৈরি\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'explorer', label: 'File Explorer' });
+          }
+          if (/\b(vs ?code|vscode|ভিএস কোড)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'code', label: 'VS Code' });
+          }
+          if (/\b(task ?manager|taskmgr|টাস্ক ম্যানেজার)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'taskmgr', label: 'Task Manager' });
+          }
+          if (/\b(cmd|command prompt|কমান্ড প্রম্পট)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'cmd_window', label: 'CMD Window' });
+          }
+          if (/\b(powershell|পাওয়ারশেল)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'powershell_window', label: 'PowerShell Window' });
+          }
+          if (/\b(terminal|টার্মিনাল)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'terminal', label: 'Terminal' });
+          }
+          if (/\b(youtube|ইউটিউব)\b/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'open_url', cmd: 'https://www.youtube.com', label: 'YouTube' });
+          }
+          if (/\b(google|গুগল)\b/i.test(lowerMsg) && !/google\s+(account|sync|drive|calendar)/i.test(lowerMsg)) {
+            multiTargets.push({ action: 'open_url', cmd: 'https://www.google.com', label: 'Google' });
+          }
+        }
+        if (multiTargets.length > 0) {
+          const directResults: typeof actionResults = [];
+          for (const tgt of multiTargets) {
+            const pcRes = await executeLocalPcBridgeAction({ action: tgt.action, cmd: tgt.cmd });
+            directResults.push({
+              type: 'pc_bridge_action',
+              ok: pcRes.ok,
+              note: pcRes.ok ? `${tgt.label}: ${pcRes.output}` : `${tgt.label}`,
+              error: pcRes.ok ? undefined : `${tgt.label}: ${pcRes.output}`,
+            });
+          }
+          actionResults = directResults;
+        }
+      }
+
       const failedResults = actionResults.filter((r) => !r.ok);
       const succeededResults = actionResults.filter((r) => r.ok);
       const toolNotes = actionResults.map((r) => (r.ok ? `✓ ${r.note}` : `✗ ${r.error || r.note}`));
@@ -2741,38 +2915,48 @@ export default function App() {
       if (data.reply) {
         let verifiedReply = data.reply;
 
-        // Truthfulness guardrail: report failed executions honestly without erasing valid partial actions
+        // Truthfulness guardrail: NEVER claim an action succeeded when reality didn't execute it
         if (failedResults.length > 0) {
           const hasCriticalFailure =
             succeededResults.length === 0 || failedResults.some((f) => f.type !== 'ui_click');
           const failureSummary = failedResults
             .map((f) => `- ${f.error || f.note}`)
             .join('\n');
+          const successSummary = succeededResults
+            .map((s) => `- ${s.note}`)
+            .join('\n');
           if (hasCriticalFailure) {
             verifiedReply =
               profile.language === 'bn'
-                ? `⚠️ **সত্যতা যাচাই (Real Execution Notice):** কমান্ডটি পাঠানো হয়েছিল, কিন্তু নিচের কাজটি বাস্তবে সম্পন্ন হয়নি:\n${failureSummary}`
-                : `⚠️ **Real Execution Verification Failed:** The action could not be completed in reality:\n${failureSummary}`;
+                ? `${succeededResults.length > 0 ? `✅ যা বাস্তবে চালু হয়েছে:\n${successSummary}\n\n` : ''}⚠️ **বাস্তবে হয়নি (সত্যতা যাচাই):** নিচের কাজটি সম্পন্ন হয়নি:\n${failureSummary}`
+                : `${succeededResults.length > 0 ? `✅ Actually opened/executed:\n${successSummary}\n\n` : ''}⚠️ **Not Completed (Real Verification):**\n${failureSummary}`;
           } else {
             verifiedReply +=
               profile.language === 'bn'
                 ? `\n\nℹ️ [নোট]: ${failureSummary}`
                 : `\n\nℹ️ [Note]: ${failureSummary}`;
           }
-        } else if ((data.actions ?? []).length === 0) {
+        } else if (succeededResults.length > 0 && (data.actions ?? []).length === 0) {
+          const doneList = succeededResults.map((s) => `✓ ${s.note}`).join('\n');
+          verifiedReply =
+            profile.language === 'bn'
+              ? `✅ সরাসরি পিসিতে ওপেন/সম্পন্ন করা হয়েছে:\n${doneList}`
+              : `✅ Directly opened/executed on your PC:\n${doneList}`;
+        } else if ((data.actions ?? []).length === 0 && succeededResults.length === 0) {
           const looksLikeFalseClaim =
-            /(পিসিতে খুলে দিয়েছি|কমান্ড চালিয়েছি|মেমোরি মুছে দিয়েছি|চ্যাট হিস্ট্রি মুছে|ডিলিট করে দিয়েছি|i have (opened|deleted|executed|cleared|scanned))/i.test(
+            /(কাজ হয়ে গেছে|সম্পন্ন হয়েছে|সম্পন্ন করেছি|করে দিয়েছি|তৈরি করে দিয়েছি|বানিয়ে দিয়েছি|খুলে দিয়েছি|খুলে ফেলেছি|চালু করে দিয়েছি|বন্ধ করে দিয়েছি|সেভ করে দিয়েছি|পাঠিয়ে দিয়েছি|সার্চ করেছি|চেক করেছি|লিখে দিয়েছি|মুছে দিয়েছি|ডিলিট করে দিয়েছি|কমান্ড চালিয়েছি|i have (opened|deleted|executed|cleared|scanned|created|saved|sent|finished|completed|launched|run|ran|written|done)|task (is )?(done|completed|finished)|already (opened|created|deleted|done)|successfully (opened|created|deleted|executed|launched|saved|sent))/i.test(
               verifiedReply
             );
           const userAskedAction =
-            /(ডিলিট|মুছে|delete|clear|স্ক্যান|scan|পিসি|pc|notepad|chrome|cmd|টার্মিনাল|terminal)/i.test(
+            /(ডিলিট|মুছে|delete|clear|স্ক্যান|scan|পিসি|pc|notepad|chrome|cmd|টার্মিনাল|terminal|ফোল্ডার|folder|ফাইল|file|খুল|খুলে|open|launch|create|বানাও|তৈরি|চালু|বন্ধ|close|kill|youtube|ইউটিউব|কমান্ড|command|পাঠাও|send)/i.test(
               text
             );
           if (looksLikeFalseClaim && userAskedAction) {
-            verifiedReply +=
+            verifiedReply =
               profile.language === 'bn'
-                ? '\n\n⚠️ [সতর্কতা]: এই ধাপে কোনো রিয়েল সিস্টেম টুল রান হয়নি, তাই অ্যাপ বা পিসিতে কোনো পরিবর্তন হয়নি। কমান্ডটি পরিষ্কার করে আবার বলুন।'
-                : '\n\n⚠️ [Verification Notice]: No real OS tool executed in this turn, so no system change happened yet. Please restate the action explicitly.';
+                ? `⚠️ **কাজটি বাস্তবে হয়নি!** AI কোনো আসল সিস্টেম/PC কমান্ড চালায়নি — তাই শুধু মেসেজে বিশ্বাস করবেন না।\n\nকারণ: পিসি ব্রিজ (` +
+                  'Zara OS Desktop .exe অথবা `Zara-OS-Assistant.bat` / `zara_pc_agent.py`) চালু না থাকলে বা কমান্ডটি স্পষ্ট না হলে সরাসরি কাজ হয় না। অনুগ্রহ করে স্পষ্ট করে বলুন (যেমন: "notepad আর chrome খুলে দাও" বা "Desktop-এ test নামে folder বানাও")।'
+                : '⚠️ **No Real Action Happened!** The AI reply claimed completion, but zero real system/PC tools actually executed.\n\nMake sure Zara OS Desktop (.exe) or the local PC bridge (`Zara-OS-Assistant.bat` / `zara_pc_agent.py`) is running, and restate the command clearly (e.g., "open notepad and chrome" or "create folder test on Desktop").';
           }
         }
 
@@ -2868,7 +3052,10 @@ export default function App() {
           }
         }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -2936,6 +3123,356 @@ export default function App() {
         setGlobalSpeakingName(null);
       },
     });
+  };
+
+  // Global Emergency STOP — halts every running subsystem immediately
+  const handleEmergencyStop = () => {
+    goalStopRef.current = true;
+    setGoalRunning(false);
+    setGoalRun((prev) =>
+      prev && prev.status === 'running'
+        ? {
+            ...prev,
+            status: 'stopped',
+            steps: prev.steps.map((s) =>
+              s.status === 'running' || s.status === 'pending' ? { ...s, status: 'stopped' } : s
+            ),
+          }
+        : prev
+    );
+    try {
+      chatAbortRef.current?.abort();
+    } catch {}
+    chatAbortRef.current = null;
+    stopAllPersonaVoice(globalAudioRef);
+    stopGlobalSpeechRecognition();
+    stopGlobalLiveSession();
+    setGlobalVoiceEnabled(false);
+    setFullAutomationEnabled(false);
+    setWorkflowSchedulerRunning(false);
+    setPendingConfirmation(null);
+    setIsSending(false);
+    setGlobalSpeakingName(null);
+    logAudit(
+      'security',
+      'stopped',
+      'EMERGENCY STOP ALL',
+      'Cancelled AI fetch, voice playback, live WS, speech wake, planner, and auto-pilot.'
+    );
+    setEmergencyToast(
+      profile.language === 'bn'
+        ? 'সব কাজ তাৎক্ষণিকভাবে থামানো হয়েছে।'
+        : 'All AI, voice, and automation tasks stopped immediately.'
+    );
+    window.setTimeout(() => setEmergencyToast(''), 3500);
+  };
+  emergencyStopRef.current = handleEmergencyStop;
+
+  // Persist Reminders & Smart Home Devices
+  useEffect(() => {
+    saveReminders(reminders);
+  }, [reminders]);
+
+  useEffect(() => {
+    saveSmartHomeDevices(smartDevices);
+  }, [smartDevices]);
+
+  // Exact-time Calendar & Reminder Alarm Watcher
+  useEffect(() => {
+    const checkDue = () => {
+      const now = new Date();
+      const todayKey = getTodayKey();
+      const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      setReminders((prev) => {
+        let changed = false;
+        const next = prev.map((r) => {
+          if (r.completed || r.lastTriggeredDate === todayKey) return r;
+          const timePart = r.datetimeIso.slice(11, 16);
+          const datePart = r.datetimeIso.slice(0, 10);
+          const isDue = r.repeatDaily
+            ? hhmm === timePart
+            : datePart === todayKey && hhmm >= timePart;
+          if (!isDue) return r;
+          changed = true;
+          logAudit('reminder', 'info', `Reminder Due: ${r.title}`, r.notes || r.datetimeIso);
+          void speakGlobalReply(
+            profile.language === 'bn'
+              ? `রিমাইন্ডার: ${r.title}`
+              : `Reminder: ${r.title}`
+          );
+          return { ...r, lastTriggeredDate: todayKey };
+        });
+        return changed ? next : prev;
+      });
+    };
+    const timer = window.setInterval(checkDue, 20_000);
+    return () => window.clearInterval(timer);
+  }, [profile.language]);
+
+  // Daily Morning Briefing once per morning when online
+  useEffect(() => {
+    if (powerState !== 'online' || profile.settings.incognitoMode) return;
+    const hr = new Date().getHours();
+    if (hr < 5 || hr >= 12) return;
+    if (getLastBriefingDate() === getTodayKey()) return;
+    markBriefingDoneToday();
+    const text = buildMorningBriefingText({
+      lang: profile.language,
+      userName: profile.displayName,
+      personaName: activePersonaDef.name,
+      tasks,
+      reminders,
+      memories,
+      health: systemHealth,
+    });
+    logAudit('ai', 'info', 'Daily Morning Briefing', text.slice(0, 180));
+    setBootToast({
+      headline: profile.language === 'bn' ? 'সুপ্রভাত! আজকের ব্রিফিং প্রস্তুত' : 'Morning Briefing Ready',
+      detail: text.split('\n')[1] || 'Tap to listen to your daily briefing.',
+      spoken: text,
+      voicePersonaId: profile.activePersona,
+    });
+  }, [powerState]);
+
+  // Desktop Global Push-to-Talk Hotkey + Emergency Stop Shortcut
+  useEffect(() => {
+    const cleanVoice = window.zaraDesktop?.onGlobalHotkey?.(() => {
+      unlockAudioPlayback();
+      setGlobalVoiceEnabled((v) => !v);
+      logAudit('voice', 'info', 'Global Hotkey Pressed', 'Toggled hands-free voice from another app.');
+    });
+    const cleanStop = window.zaraDesktop?.onEmergencyStop?.(() => {
+      emergencyStopRef.current();
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'x') {
+        e.preventDefault();
+        emergencyStopRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      cleanVoice?.();
+      cleanStop?.();
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  // Screen Vision capture (Desktop local bridge first, browser getDisplayMedia fallback)
+  const handleAnalyzeScreen = async (
+    question: string
+  ): Promise<{ ok: boolean; analysis?: string; previewUrl?: string; error?: string }> => {
+    try {
+      let base64 = '';
+      let mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg';
+      try {
+        const localRes = await fetch('http://127.0.0.1:3847/screenshot', {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (localRes.ok) {
+          const localData = (await localRes.json()) as { ok?: boolean; screenshotBase64?: string };
+          if (localData.ok && localData.screenshotBase64) {
+            base64 = localData.screenshotBase64;
+          }
+        }
+      } catch {
+        // fallback to browser screen capture
+      }
+      if (!base64) {
+        if (!navigator.mediaDevices?.getDisplayMedia) {
+          return { ok: false, error: 'Screen capture not supported in this browser.' };
+        }
+        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        const video = document.createElement('video');
+        video.srcObject = stream;
+        await video.play();
+        await new Promise((r) => setTimeout(r, 250));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.min(1280, video.videoWidth || 1280);
+        canvas.height = Math.round(
+          (canvas.width / Math.max(1, video.videoWidth || 1280)) * (video.videoHeight || 720)
+        );
+        const ctx = canvas.getContext('2d');
+        ctx?.drawImage(video, 0, 0, canvas.width, canvas.height);
+        stream.getTracks().forEach((tr) => tr.stop());
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+        base64 = dataUrl.split(',')[1] || '';
+      }
+      if (!base64) {
+        return { ok: false, error: 'No screen frame captured.' };
+      }
+      const previewUrl = `data:${mimeType};base64,${base64}`;
+      const res = await fetch('/api/ai/vision-analyze-screen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: base64,
+          imageMimeType: mimeType,
+          question,
+          language: profile.language,
+          geminiApiKeys: getEnabledGeminiApiKeys(profile.settings.geminiApiKey),
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; analysis?: string; error?: string };
+      if (!res.ok || !data.ok || !data.analysis) {
+        logAudit('vision', 'error', 'Screen Vision Failed', data.error || 'Vision API failed');
+        return { ok: false, previewUrl, error: data.error || 'Could not analyze screen.' };
+      }
+      logAudit('vision', 'ok', 'Screen Vision Analyzed', data.analysis.slice(0, 140));
+      return { ok: true, previewUrl, analysis: data.analysis };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Screen capture cancelled.';
+      logAudit('vision', 'error', 'Screen Vision Error', msg);
+      return { ok: false, error: msg };
+    }
+  };
+
+  // Autonomous Multi-Step Goal Planner with Auto-Retry
+  const handleStartGoalPlan = async (goal: string) => {
+    if (goalRunning) return;
+    goalStopRef.current = false;
+    setGoalRunning(true);
+    logAudit('planner', 'info', 'Goal Plan Started', goal);
+    try {
+      const planRes = await fetch('/api/ai/plan-goal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          goal,
+          language: profile.language,
+          geminiApiKeys: getEnabledGeminiApiKeys(profile.settings.geminiApiKey),
+        }),
+      });
+      const planData = (await planRes.json()) as {
+        ok?: boolean;
+        steps?: Array<{ title: string; prompt: string; maxRetries?: number }>;
+      };
+      const rawSteps = planData.steps || [];
+      if (!rawSteps.length) {
+        throw new Error('Could not decompose goal into steps.');
+      }
+      const runId = `plan_${Date.now()}`;
+      let stepsState = rawSteps.map((s, idx) => ({
+        id: `${runId}_${idx}`,
+        title: s.title,
+        prompt: s.prompt,
+        maxRetries: s.maxRetries || 2,
+        attempts: 0,
+        status: 'pending' as GoalPlanRun['steps'][number]['status'],
+        output: undefined as string | undefined,
+        error: undefined as string | undefined,
+      }));
+      setGoalRun({ id: runId, goal, status: 'running', steps: stepsState, createdAtMs: Date.now() });
+
+      let previousContext = '';
+      for (let i = 0; i < stepsState.length; i++) {
+        if (goalStopRef.current) {
+          stepsState = stepsState.map((s, idx) => (idx >= i ? { ...s, status: 'stopped' } : s));
+          setGoalRun({ id: runId, goal, status: 'stopped', steps: stepsState, createdAtMs: Date.now() });
+          return;
+        }
+        let succeeded = false;
+        let lastErr = '';
+        for (let attempt = 1; attempt <= stepsState[i].maxRetries; attempt++) {
+          if (goalStopRef.current) break;
+          stepsState = stepsState.map((s, idx) =>
+            idx === i ? { ...s, status: 'running', attempts: attempt, error: undefined } : s
+          );
+          setGoalRun({ id: runId, goal, status: 'running', steps: stepsState, createdAtMs: Date.now() });
+          try {
+            const stepRes = await fetch('/api/ai/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                message: `${stepsState[i].prompt}${previousContext ? `\n\nContext from previous step:\n${previousContext.slice(0, 600)}` : ''}`,
+                personaId: profile.activePersona,
+                personaPrompt: activePersonaDef.systemPrompt,
+                language: profile.language,
+                teamMode: false,
+                incognitoMode: profile.settings.incognitoMode,
+                autoSaveMemory: false,
+                memories: [],
+                history: [],
+                ...aiEngineConfig,
+              }),
+            });
+            const stepJson = (await stepRes.json()) as { reply?: string; error?: string };
+            if (!stepRes.ok || !stepJson.reply) {
+              throw new Error(stepJson.error || `HTTP ${stepRes.status}`);
+            }
+            succeeded = true;
+            previousContext = stepJson.reply;
+            stepsState = stepsState.map((s, idx) =>
+              idx === i ? { ...s, status: 'done', output: stepJson.reply } : s
+            );
+            setGoalRun({ id: runId, goal, status: 'running', steps: stepsState, createdAtMs: Date.now() });
+            logAudit('planner', 'ok', `Step ${i + 1}: ${stepsState[i].title}`, `Completed on try ${attempt}`);
+            break;
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : 'Step execution error';
+            logAudit('planner', 'error', `Step ${i + 1} retry ${attempt}`, lastErr);
+            await new Promise((r) => setTimeout(r, 900));
+          }
+        }
+        if (!succeeded && !goalStopRef.current) {
+          stepsState = stepsState.map((s, idx) =>
+            idx === i ? { ...s, status: 'failed', error: lastErr || 'Failed after retries' } : s
+          );
+          setGoalRun({ id: runId, goal, status: 'failed', steps: stepsState, createdAtMs: Date.now() });
+          return;
+        }
+      }
+      if (!goalStopRef.current) {
+        setGoalRun({ id: runId, goal, status: 'completed', steps: stepsState, createdAtMs: Date.now() });
+        logAudit('planner', 'ok', 'Goal Plan Completed', goal);
+        void speakGlobalReply(
+          profile.language === 'bn'
+            ? `কাজটি সব ধাপসহ সফলভাবে শেষ হয়েছে: ${goal}`
+            : `All steps completed for: ${goal}`
+        );
+      }
+    } catch (err) {
+      logAudit('planner', 'error', 'Goal Plan Error', err instanceof Error ? err.message : 'Failed');
+    } finally {
+      setGoalRunning(false);
+    }
+  };
+
+  // Real Smart Home Device Toggle Handler
+  const handleToggleSmartDevice = async (dev: SmartHomeDevice, action: 'turn_on' | 'turn_off') => {
+    try {
+      const domain = dev.entityId?.split('.')[0] || dev.kind || 'switch';
+      const res = await fetch('/api/smarthome/call', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: dev.provider,
+          baseUrl: dev.baseUrl,
+          token: dev.token,
+          domain,
+          service: action,
+          entityId: dev.entityId,
+          webhookUrl: dev.webhookUrl,
+          payload: { entityId: dev.entityId || dev.name, action },
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      logAudit(
+        'smarthome',
+        res.ok && data.ok ? 'ok' : 'error',
+        `${dev.name}: ${action}`,
+        data.message || data.error || ''
+      );
+      if (res.ok && data.ok) {
+        setSmartDevices((prev) =>
+          prev.map((d) =>
+            d.id === dev.id ? { ...d, lastKnownState: action === 'turn_on' ? 'on' : 'off' } : d
+          )
+        );
+      }
+    } catch (err) {
+      logAudit('smarthome', 'error', `${dev.name}: ${action}`, err instanceof Error ? err.message : 'Network error');
+    }
   };
 
   const stopGlobalSpeechRecognition = () => {
@@ -4200,6 +4737,44 @@ export default function App() {
 
           <button
             type="button"
+            onClick={() => {
+              setCommandCenterTab('vision');
+              setCommandCenterOpen(true);
+            }}
+            className="hidden sm:inline-flex p-1.5 sm:p-2 rounded-lg border border-black/10 dark:border-white/10 hover:border-sky-500/40 text-sky-400 transition-colors shrink-0"
+            title="Screen Vision — capture and analyze what is on screen"
+            aria-label="Screen Vision"
+          >
+            <Eye className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setCommandCenterTab('log');
+              setCommandCenterOpen(true);
+            }}
+            className="inline-flex items-center gap-1 p-1.5 sm:px-2 sm:py-1.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-sky-500/40 text-slate-300 text-xs transition-colors shrink-0"
+            title="Command Center: Audit Log, Goal Planner, Morning Briefing, Calendar & Smart Home"
+            aria-label="Command Center"
+          >
+            <ScrollText className="w-4 h-4 text-sky-400" />
+            <span className="hidden 2xl:inline">Log</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => emergencyStopRef.current()}
+            aria-label="STOP ALL"
+            title="EMERGENCY STOP — instantly stops AI, voice, live session, planner, and auto-pilot (Ctrl+Shift+X)"
+            className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-[0_0_12px_rgba(244,63,94,0.4)] transition-colors shrink-0"
+          >
+            <OctagonX className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">STOP</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handlePowerOff}
             aria-label="Power Off / Standby"
             title="Power Off / Standby"
@@ -5104,6 +5679,12 @@ export default function App() {
             onToggleVoiceNote={(img, clearImg) => void toggleGlobalVoiceNote(img, clearImg)}
             onSendLiveVideoFrame={sendLiveVideoFrame}
             globalSpeakingName={globalSpeakingName}
+            onStopSpeaking={() => {
+              stopAllPersonaVoice(globalAudioRef);
+              isTtsPlayingRef.current = false;
+              ttsEndedAtRef.current = Date.now();
+              setGlobalSpeakingName(null);
+            }}
             fullAutomationEnabled={fullAutomationEnabled}
             onSelectConversation={(id) => void handleSelectConversation(id)}
             onNewConversation={() => void handleNewConversation()}
@@ -5449,6 +6030,12 @@ export default function App() {
         onToggleLiveSession={() => void toggleGlobalLiveSession()}
         isSpeechListening={isSpeechListening}
         globalSpeakingName={globalSpeakingName}
+        onStopSpeaking={() => {
+          stopAllPersonaVoice(globalAudioRef);
+          isTtsPlayingRef.current = false;
+          ttsEndedAtRef.current = Date.now();
+          setGlobalSpeakingName(null);
+        }}
         liveSpeechInterim={liveSpeechInterim}
         liveTranscript={liveTranscript}
         globalLastReply={globalLastReply}
@@ -5510,6 +6097,97 @@ export default function App() {
           displayName={profile.displayName}
           onPowerOn={handlePowerOnFromStandby}
         />
+      )}
+      <CommandCenterDrawer
+        open={commandCenterOpen}
+        initialTab={commandCenterTab}
+        lang={uiLang}
+        userName={profile.displayName}
+        personaName={activePersonaDef.name}
+        auditEntries={auditEntries}
+        onClearAudit={() => {
+          setAuditEntries([]);
+          saveAuditLog([]);
+        }}
+        health={systemHealth}
+        tasks={tasks}
+        memories={memories}
+        reminders={reminders}
+        onAddReminder={(item) => {
+          const newRem: ScheduledReminder = {
+            ...item,
+            id: `rem_${Date.now()}`,
+            completed: false,
+            createdAtMs: Date.now(),
+          };
+          setReminders((prev) => [newRem, ...prev]);
+          logAudit('reminder', 'ok', `Added Reminder: ${newRem.title}`, newRem.datetimeIso);
+        }}
+        onToggleReminder={(id) =>
+          setReminders((prev) =>
+            prev.map((r) => (r.id === id ? { ...r, completed: !r.completed } : r))
+          )
+        }
+        onDeleteReminder={(id) =>
+          setReminders((prev) => prev.filter((r) => r.id !== id))
+        }
+        smartDevices={smartDevices}
+        onAddSmartDevice={(dev) => {
+          const created: SmartHomeDevice = {
+            ...dev,
+            id: `sh_${Date.now()}`,
+            lastKnownState: 'unknown',
+            createdAtMs: Date.now(),
+          };
+          setSmartDevices((prev) => [...prev, created]);
+          logAudit('smarthome', 'ok', `Added Device: ${created.name}`, created.provider);
+        }}
+        onDeleteSmartDevice={(id) =>
+          setSmartDevices((prev) => prev.filter((d) => d.id !== id))
+        }
+        onToggleSmartDevice={handleToggleSmartDevice}
+        goalRun={goalRun}
+        goalRunning={goalRunning}
+        onStartGoalPlan={handleStartGoalPlan}
+        onEmergencyStop={handleEmergencyStop}
+        onSpeakText={(txt) => void speakGlobalReply(txt)}
+        onAnalyzeScreen={handleAnalyzeScreen}
+        onQuickChat={(p) => {
+          setMobileAssistantOpen(true);
+          void handleSendMessage(p);
+        }}
+        onClose={() => setCommandCenterOpen(false)}
+      />
+
+      {/* Proactive System Alert Banner */}
+      {proactiveAlerts.length > 0 && powerState === 'online' && (
+        <div className="fixed bottom-4 left-4 z-40 max-w-sm w-[calc(100%-2rem)] rounded-xl border border-amber-500/40 bg-[#0A101F]/95 backdrop-blur-md px-3.5 py-2.5 shadow-xl">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-amber-300">{proactiveAlerts[0].title}</div>
+                <div className="text-[11px] text-slate-300">{proactiveAlerts[0].detail}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => dismissProactiveAlert(proactiveAlerts[0].id)}
+              className="text-slate-400 hover:text-white shrink-0"
+              aria-label="Dismiss alert"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Emergency Stop Feedback Toast */}
+      {emergencyToast && (
+        <div className="fixed top-16 right-4 z-50 rounded-xl border border-rose-500/50 bg-rose-950/95 px-4 py-2.5 text-xs font-semibold text-rose-100 shadow-2xl flex items-center gap-2">
+          <OctagonX className="w-4 h-4 text-rose-400" />
+          <span>{emergencyToast}</span>
+        </div>
       )}
     </div>
   );

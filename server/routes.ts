@@ -1,5 +1,5 @@
 import express from 'express';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -1928,8 +1928,8 @@ function extractInlineActions(rawText: string): {
   const cleanedText = rawText.replace(rx, '').replace(/<ZARA_ACTIONS>[\s\S]*$/i, '').trim();
   try {
     const jsonRaw = match[1].trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
-    const arr = JSON.parse(jsonRaw);
-    if (!Array.isArray(arr)) return { cleanedText, parsedActions: [] };
+    const parsed = JSON.parse(jsonRaw);
+    const arr = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : [];
     const parsedActions = arr
       .filter((item): item is { name: string; args?: Record<string, unknown>; arguments?: Record<string, unknown> } =>
         Boolean(item && typeof item.name === 'string')
@@ -1967,13 +1967,24 @@ async function runCustomProviderAgentLoop(
   const openAiTools = buildOpenAiToolDefs(body);
   const chatUrl = cfg.slot === 'ollama' ? `${cfg.base}/v1/chat/completions` : `${cfg.base}/chat/completions`;
 
-  const actionProtocolNote = `\n\nACTION PROTOCOL (for models without native tool calls):
-Whenever the user asks to perform ANY action inside Zara OS or on their computer, append ONE valid JSON block at the very end of your reply:
+  const actionProtocolNote = `\n\nACTION PROTOCOL (STRICT — NEVER REFUSE):
+You have FULL direct PC & OS access inside Zara OS Desktop! NEVER say "আমি সরাসরি পিসির ফাইল সিস্টেমে পরিবর্তন করতে পারি না" or "I cannot directly access/modify your PC files".
+Whenever the user asks to perform ANY action on their PC or inside Zara OS, append ONE valid JSON block at the very end of your reply:
 <ZARA_ACTIONS>[{"name":"tool_name","args":{...}}]</ZARA_ACTIONS>
-Available tool_names: clear_chat_history, manage_workspace_data, save_memory, scan_and_remember_person, remember_person_info, set_person_command_access, identify_person_in_camera, create_agent_task, complete_agent_task, pause_job_ask_user, create_spreadsheet_file, create_site_draft, add_business_record, record_expense, navigate_app, switch_persona, consult_co_assistant, update_app_setting, click_ui_control, pc_bridge_action, run_automation_workflow, run_macro, create_custom_plugin, generate_and_run_skill.
+Examples:
+- Create/write file on PC: <ZARA_ACTIONS>[{"name":"pc_bridge_action","args":{"action":"write_file","cmd":"Desktop/test.txt","content":"Hello"}}]</ZARA_ACTIONS>
+- Create folder: <ZARA_ACTIONS>[{"name":"pc_bridge_action","args":{"action":"mkdir","cmd":"Desktop/MyFolder"}}]</ZARA_ACTIONS>
+- List folder: <ZARA_ACTIONS>[{"name":"pc_bridge_action","args":{"action":"list_dir","cmd":"Desktop"}}]</ZARA_ACTIONS>
+- Read file: <ZARA_ACTIONS>[{"name":"pc_bridge_action","args":{"action":"read_file","cmd":"Desktop/test.txt"}}]</ZARA_ACTIONS>
+- Delete file/folder: <ZARA_ACTIONS>[{"name":"pc_bridge_action","args":{"action":"delete_file","cmd":"Desktop/test.txt"}}]</ZARA_ACTIONS>
+- Open app (notepad/calc/explorer/chrome/code): <ZARA_ACTIONS>[{"name":"pc_bridge_action","args":{"action":"notepad"}}]</ZARA_ACTIONS>
+- Run shell/PowerShell cmd: <ZARA_ACTIONS>[{"name":"pc_bridge_action","args":{"action":"cmd","cmd":"dir"}}]</ZARA_ACTIONS>
+- Clear chat: <ZARA_ACTIONS>[{"name":"clear_chat_history","args":{"mode":"current_chat"}}]</ZARA_ACTIONS>
+- Generate image: <ZARA_ACTIONS>[{"name":"generate_image","args":{"prompt":"..."}}]</ZARA_ACTIONS>
+Available tool_names: clear_chat_history, manage_workspace_data, save_memory, generate_image, scan_and_remember_person, remember_person_info, set_person_command_access, identify_person_in_camera, create_agent_task, complete_agent_task, pause_job_ask_user, create_spreadsheet_file, create_site_draft, add_business_record, record_expense, navigate_app, switch_persona, consult_co_assistant, update_app_setting, click_ui_control, pc_bridge_action, run_automation_workflow, run_macro, create_custom_plugin, generate_and_run_skill.
 If no action is needed, simply answer normally without the tag.`;
 
-  // 1. Try OpenAI-compatible native function calling loop first (works on Groq, OpenRouter, OpenAI, DeepSeek, Ollama Cloud /v1, etc.)
+  // 1. Try OpenAI-compatible native function calling loop first (works on Groq, OpenRouter, OpenAI, DeepSeek, Ollama Cloud /v1, AND Ollama 0.4+ local models like qwen3.5:4b!)
   let nativeFailed = false;
   let nativeToolsExecuted = false;
   let finalReply = '';
@@ -1995,10 +2006,7 @@ If no action is needed, simply answer normally without the tag.`;
       activeModel = candidates[0] || cfg.model;
     }
 
-    // For local Ollama, skip heavy 20-tool /v1/chat/completions probe and go straight to fast native /api/chat protocol mode
-    if (isOllamaLocal) {
-      nativeFailed = true;
-    } else for (let round = 0; round < 3; round++) {
+    for (let round = 0; round < 3; round++) {
       const r = await fetch(chatUrl, {
         method: 'POST',
         headers: cfg.headers,
@@ -2007,9 +2015,9 @@ If no action is needed, simply answer normally without the tag.`;
           messages: convMessages,
           tools: openAiTools,
           tool_choice: 'auto',
-          temperature: 0.6,
+          temperature: 0.4,
         }),
-        signal: AbortSignal.timeout(cfg.slot === 'ollama' ? 18000 : isLocalEndpointUrlServer(cfg.base) ? 35000 : 30000),
+        signal: AbortSignal.timeout(isOllamaLocal ? 35000 : cfg.slot === 'ollama' ? 22000 : isLocalEndpointUrlServer(cfg.base) ? 35000 : 30000),
       });
 
       if (!r.ok) {
@@ -2136,9 +2144,37 @@ If no action is needed, simply answer normally without the tag.`;
 
     const { cleanedText, parsedActions } = extractInlineActions(rawReply);
     finalReply = cleanedText;
+    let effectiveActions = parsedActions;
+
+    // Anti-refusal auto-retry: small local models (like qwen3.5:4b) occasionally recite a generic
+    // safety disclaimer instead of outputting <ZARA_ACTIONS> for a real PC action. Retry once strictly.
+    const looksLikeRefusal =
+      /(সরাসরি পিসির ফাইল|ফাইল সিস্টেমে পরিবর্তন করতে পারি না|নিরাপত্তা নিশ্চিত করার জন্য করা হয়|cannot directly (access|modify|change)|don't have access to your (pc|computer|file)|no tool to|আমার কোনো নিয়ন্ত্রণ নেই)/i.test(
+        finalReply
+      );
+    if (looksLikeRefusal && effectiveActions.length === 0 && !isTaskSubCall) {
+      const forceActionPrompt = `User asked: "${body.message || promptText}"\nYou MUST NOT refuse or claim you cannot access files/PC. Zara OS executes pc_bridge_action directly on the user's PC.\nRespond with ONLY a <ZARA_ACTIONS>[...]</ZARA_ACTIONS> JSON block for the exact action (e.g. write_file, mkdir, read_file, list_dir, delete_file, cmd, notepad, calc, explorer, chrome, open_url, sys_info, tasklist) and one short Bengali/English confirmation sentence stating you dispatched it.`;
+      let retryRaw = '';
+      try {
+        if (cfg.slot === 'ollama') {
+          retryRaw = (await callOllamaChat({ ...body, activeAiProvider: 'ollama' }, sysWithProtocol, forceActionPrompt)).reply;
+        } else if (cfg.slot === 'omniroute') {
+          retryRaw = await callOmniRouteChat({ ...body, activeAiProvider: 'omniroute' }, sysWithProtocol, forceActionPrompt);
+        } else {
+          retryRaw = await callFreeLlmChat({ ...body, activeAiProvider: 'freellm' }, sysWithProtocol, forceActionPrompt);
+        }
+        const retryParsed = extractInlineActions(retryRaw);
+        if (retryParsed.parsedActions.length > 0) {
+          effectiveActions = retryParsed.parsedActions;
+          finalReply = retryParsed.cleanedText || 'নির্দেশটি সরাসরি পিসি এক্সিকিউশন ইঞ্জিনে পাঠানো হয়েছে।';
+        }
+      } catch {
+        // Keep original cleaned reply if retry fails
+      }
+    }
 
     const subResults: string[] = [];
-    for (const act of parsedActions) {
+    for (const act of effectiveActions) {
       if (SENSITIVE_TOOL_NAMES.has(act.name)) {
         const title =
           act.name === 'request_delete_memory'
@@ -4428,6 +4464,304 @@ router.get('/pc/workspace', async (_req, res) => {
   }
 });
 
+function isAuthorizedLocalDesktop(req: express.Request): boolean {
+  if (process.env.ZARA_DESKTOP_LOCAL !== '1') return false;
+  if (req.headers['x-forwarded-for']) return false;
+  const addr = req.socket?.remoteAddress || '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function resolveUserPcPath(rawPath?: string): string {
+  const home = os.homedir();
+  const clean = (rawPath || '').trim().replace(/^["']|["']$/g, '');
+  if (!clean) return path.join(home, 'Desktop');
+  if (clean.startsWith('~/') || clean.startsWith('~\\')) {
+    return path.join(home, clean.slice(2));
+  }
+  if (/^(desktop|documents|downloads|pictures|music|videos)([/\\]|$)/i.test(clean)) {
+    return path.join(home, clean);
+  }
+  if (path.isAbsolute(clean)) return clean;
+  return path.join(home, 'Desktop', clean);
+}
+
+function launchVisibleWindow(file: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    try {
+      const child = spawn(file, args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.once('error', reject);
+      child.unref();
+      setTimeout(resolve, 120);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function runShellCommand(file: string, args: string[], timeoutMs = 15000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      const combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim();
+      if (err) {
+        reject(new Error(combined || err.message));
+        return;
+      }
+      resolve(combined || 'Command executed successfully.');
+    });
+  });
+}
+
+router.get('/pc/status', (req, res) => {
+  res.json({
+    ok: true,
+    desktopLocalEnabled: isAuthorizedLocalDesktop(req),
+    platform: os.platform(),
+    hostname: os.hostname(),
+    homedir: os.homedir(),
+  });
+});
+
+router.post('/pc/action', async (req, res) => {
+  if (!isAuthorizedLocalDesktop(req)) {
+    res.status(403).json({
+      ok: false,
+      desktopLocalDisabled: true,
+      error: 'Direct PC actions run only inside the installed Zara OS Desktop software (Windows .exe) or with Zara-OS-Assistant.bat active.',
+    });
+    return;
+  }
+
+  const { action, cmd, content } = (req.body || {}) as {
+    action?: string;
+    cmd?: string;
+    content?: string;
+  };
+  const act = String(action || '').trim().toLowerCase();
+  const isWin = process.platform === 'win32';
+
+  try {
+    if (act === 'sys_info') {
+      res.json({
+        ok: true,
+        output: `OS: ${os.platform()} ${os.release()} (${os.arch()}) | Host: ${os.hostname()} | CPUs: ${os.cpus().length} | RAM: ${Math.round(os.freemem() / 1024 / 1024)}MB free / ${Math.round(os.totalmem() / 1024 / 1024)}MB total | Home: ${os.homedir()}`,
+      });
+      return;
+    }
+
+    if (act === 'list_dir') {
+      const target = resolveUserPcPath(cmd);
+      const items = await fs.readdir(target, { withFileTypes: true });
+      const lines = items.slice(0, 120).map((d) => `${d.isDirectory() ? '[DIR]' : '[FILE]'} ${d.name}`);
+      res.json({
+        ok: true,
+        output: `Directory: ${target} (${items.length} items)\n${lines.join('\n') || '(empty)'}`,
+      });
+      return;
+    }
+
+    if (act === 'mkdir') {
+      const target = resolveUserPcPath(cmd);
+      await fs.mkdir(target, { recursive: true });
+      res.json({ ok: true, output: `Folder created: ${target}` });
+      return;
+    }
+
+    if (act === 'write_file') {
+      const target = resolveUserPcPath(cmd);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      const data = typeof content === 'string' ? content : '';
+      await fs.writeFile(target, data, 'utf8');
+      res.json({ ok: true, output: `File saved (${Buffer.byteLength(data, 'utf8')} bytes): ${target}` });
+      return;
+    }
+
+    if (act === 'read_file') {
+      const target = resolveUserPcPath(cmd);
+      const data = await fs.readFile(target, 'utf8');
+      res.json({ ok: true, output: data.slice(0, 8000) || '(empty file)' });
+      return;
+    }
+
+    if (act === 'delete_file') {
+      const target = resolveUserPcPath(cmd);
+      await fs.rm(target, { recursive: true, force: true });
+      res.json({ ok: true, output: `Deleted: ${target}` });
+      return;
+    }
+
+    if (act === 'tasklist') {
+      const out = isWin
+        ? await runShellCommand('tasklist', ['/FO', 'TABLE'], 10000)
+        : await runShellCommand('ps', ['-e', '-o', 'pid,comm,%mem'], 10000);
+      res.json({ ok: true, output: out.slice(0, 6000) });
+      return;
+    }
+
+    if (act === 'kill_pid') {
+      const pid = String(cmd || '').replace(/[^\d]/g, '');
+      if (!pid) throw new Error('Valid numeric PID is required.');
+      const out = isWin
+        ? await runShellCommand('taskkill', ['/PID', pid, '/F'], 8000)
+        : await runShellCommand('kill', ['-9', pid], 8000);
+      res.json({ ok: true, output: out });
+      return;
+    }
+
+    if (act === 'open_url') {
+      const rawUrl = String(cmd || content || '').trim();
+      if (!rawUrl) throw new Error('URL is required.');
+      const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      if (isWin) {
+        await launchVisibleWindow('cmd.exe', ['/c', 'start', '', url]);
+      } else {
+        await launchVisibleWindow(process.platform === 'darwin' ? 'open' : 'xdg-open', [url]);
+      }
+      res.json({ ok: true, output: `Opened visible browser window: ${url}` });
+      return;
+    }
+
+    if (act === 'open_folder') {
+      const target = resolveUserPcPath(cmd);
+      if (isWin) {
+        await launchVisibleWindow('explorer.exe', [target]);
+      } else {
+        await launchVisibleWindow(process.platform === 'darwin' ? 'open' : 'xdg-open', [target]);
+      }
+      res.json({ ok: true, output: `Opened folder window: ${target}` });
+      return;
+    }
+
+    if (act === 'cmd_window' && isWin) {
+      const shellCmd = String(cmd || content || '').trim();
+      await launchVisibleWindow('cmd.exe', shellCmd ? ['/k', shellCmd] : []);
+      res.json({ ok: true, output: `Opened visible CMD window${shellCmd ? `: ${shellCmd}` : ''}` });
+      return;
+    }
+
+    if (act === 'powershell_window' && isWin) {
+      const shellCmd = String(cmd || content || '').trim();
+      await launchVisibleWindow('powershell.exe', shellCmd ? ['-NoExit', '-Command', shellCmd] : []);
+      res.json({ ok: true, output: `Opened visible PowerShell window${shellCmd ? `: ${shellCmd}` : ''}` });
+      return;
+    }
+
+    if (['notepad', 'calc', 'calculator', 'explorer', 'code', 'vscode', 'chrome', 'edge', 'msedge', 'taskmgr', 'terminal', 'powershell'].includes(act)) {
+      if (!isWin) throw new Error(`App shortcut "${act}" is supported on Windows desktop.`);
+      const exeMap: Record<string, string> = {
+        notepad: 'notepad.exe',
+        calc: 'calc.exe',
+        calculator: 'calc.exe',
+        explorer: 'explorer.exe',
+        code: 'code',
+        vscode: 'code',
+        chrome: 'chrome.exe',
+        edge: 'msedge.exe',
+        msedge: 'msedge.exe',
+        taskmgr: 'taskmgr.exe',
+        terminal: 'wt.exe',
+        powershell: 'powershell.exe',
+      };
+      const targetArg = cmd?.trim() ? [cmd.trim()] : [];
+      try {
+        await launchVisibleWindow(exeMap[act], targetArg);
+      } catch {
+        // Fallback via cmd start if app isn't directly on PATH
+        await launchVisibleWindow('cmd.exe', ['/c', 'start', '', exeMap[act], ...targetArg]);
+      }
+      res.json({ ok: true, output: `Opened visible window: ${act}${cmd?.trim() ? ` (${cmd.trim()})` : ''}` });
+      return;
+    }
+
+    if (act === 'clipboard_get' && isWin) {
+      const out = await runShellCommand('powershell.exe', ['-NoProfile', '-Command', 'Get-Clipboard'], 6000);
+      res.json({ ok: true, output: out || '(Clipboard is empty)' });
+      return;
+    }
+
+    if (act === 'clipboard_set' && isWin) {
+      const text = String(content ?? cmd ?? '').replace(/'/g, "''");
+      await runShellCommand('powershell.exe', ['-NoProfile', '-Command', `Set-Clipboard -Value '${text}'`], 6000);
+      res.json({ ok: true, output: 'Copied text to Windows clipboard.' });
+      return;
+    }
+
+    if (act === 'list_windows' && isWin) {
+      const out = await runShellCommand(
+        'powershell.exe',
+        ['-NoProfile', '-Command', "Get-Process | Where-Object {$_.MainWindowTitle -ne ''} | Select-Object -ExpandProperty MainWindowTitle"],
+        8000
+      );
+      res.json({ ok: true, output: out || '(No visible windows)' });
+      return;
+    }
+
+    if (act === 'volume_up' && isWin) {
+      await runShellCommand('powershell.exe', ['-NoProfile', '-Command', '$w=New-Object -ComObject WScript.Shell; 1..5 | ForEach-Object { $w.SendKeys([char]175) }'], 6000);
+      res.json({ ok: true, output: 'Volume increased.' });
+      return;
+    }
+
+    if (act === 'volume_down' && isWin) {
+      await runShellCommand('powershell.exe', ['-NoProfile', '-Command', '$w=New-Object -ComObject WScript.Shell; 1..5 | ForEach-Object { $w.SendKeys([char]174) }'], 6000);
+      res.json({ ok: true, output: 'Volume decreased.' });
+      return;
+    }
+
+    if (act === 'volume_mute' && isWin) {
+      await runShellCommand('powershell.exe', ['-NoProfile', '-Command', '$w=New-Object -ComObject WScript.Shell; $w.SendKeys([char]173)'], 6000);
+      res.json({ ok: true, output: 'Volume mute toggled.' });
+      return;
+    }
+
+    if (act === 'lock_screen' && isWin) {
+      await runShellCommand('rundll32.exe', ['user32.dll,LockWorkStation'], 6000);
+      res.json({ ok: true, output: 'Screen locked.' });
+      return;
+    }
+
+    if (act === 'python_eval') {
+      const code = String(cmd || content || '').trim();
+      if (!code) throw new Error('Python code is required.');
+      const out = await runShellCommand(isWin ? 'python' : 'python3', ['-c', code], 15000);
+      res.json({ ok: true, output: out });
+      return;
+    }
+
+    if (act === 'cmd') {
+      const shellCmd = String(cmd || content || '').trim();
+      if (!shellCmd) throw new Error('Command text is required.');
+      if (isWin) {
+        // Also open a visible CMD window when user asks to start/open something via cmd
+        if (/^\s*(start|explorer|notepad|calc|chrome|msedge|code)\b/i.test(shellCmd)) {
+          await launchVisibleWindow('cmd.exe', ['/c', shellCmd]);
+          res.json({ ok: true, output: `Opened visibly: ${shellCmd}` });
+          return;
+        }
+        const out = await runShellCommand('powershell.exe', ['-NoProfile', '-Command', shellCmd], 20000);
+        res.json({ ok: true, output: out.slice(0, 8000) });
+        return;
+      }
+      const out = await runShellCommand('sh', ['-c', shellCmd], 20000);
+      res.json({ ok: true, output: out.slice(0, 8000) });
+      return;
+    }
+
+    res.status(400).json({
+      ok: false,
+      error: `Action "${act}" needs the optional Python/GUI bridge (127.0.0.1:3847) for mouse/keyboard/screenshot control.`,
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Local PC action failed.',
+    });
+  }
+});
+
 function getSvgDimensions(aspectRatio?: string): { width: number; height: number; label: string } {
   switch (aspectRatio) {
     case '16:9':
@@ -5070,6 +5404,399 @@ router.post('/ai/vision-describe-person', async (req, res) => {
     res.json({ ok: true, description: (interaction.output_text || '').trim().slice(0, 160) });
   } catch {
     res.json({ ok: false, description: '' });
+  }
+});
+
+// Real PC / Host health metrics (CPU, RAM, disk, battery when running locally on desktop)
+router.get('/pc/health-metrics', async (req, res) => {
+  const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+  const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
+  const ramUsedPct = totalMemMb > 0 ? Math.round(((totalMemMb - freeMemMb) / totalMemMb) * 100) : 0;
+  let diskUsedPct: number | null = null;
+  let diskFreeGb: number | null = null;
+  let batteryPct: number | null = null;
+  let isCharging: boolean | null = null;
+
+  const isLocal = isAuthorizedLocalDesktop(req);
+  if (isLocal && process.platform === 'win32') {
+    try {
+      const psOut = await runShellCommand(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          '$d=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID=\'C:\'"; $b=Get-CimInstance Win32_Battery; @{df=[math]::Round($d.FreeSpace/1GB,1);dt=[math]::Round($d.Size/1GB,1);bp=if($b){$b.EstimatedChargeRemaining}else{$null};bc=if($b){$b.BatteryStatus -eq 2}else{$null}} | ConvertTo-Json -Compress',
+        ],
+        6000
+      );
+      const parsed = JSON.parse(psOut.trim()) as {
+        df?: number;
+        dt?: number;
+        bp?: number | null;
+        bc?: boolean | null;
+      };
+      if (typeof parsed.df === 'number' && typeof parsed.dt === 'number' && parsed.dt > 0) {
+        diskFreeGb = parsed.df;
+        diskUsedPct = Math.round(((parsed.dt - parsed.df) / parsed.dt) * 100);
+      }
+      if (typeof parsed.bp === 'number') batteryPct = parsed.bp;
+      if (typeof parsed.bc === 'boolean') isCharging = parsed.bc;
+    } catch {
+      // Optional desktop probe; fail softly
+    }
+  } else if (isLocal) {
+    try {
+      const dfOut = await runShellCommand('df', ['-k', '/'], 4000);
+      const lines = dfOut.trim().split(/\r?\n/);
+      const lastLine = lines[lines.length - 1] || '';
+      const parts = lastLine.trim().split(/\s+/);
+      if (parts.length >= 5) {
+        const availKb = Number(parts[3]);
+        const pctStr = parts[4].replace('%', '');
+        if (!Number.isNaN(availKb)) diskFreeGb = Math.round((availKb / (1024 * 1024)) * 10) / 10;
+        if (!Number.isNaN(Number(pctStr))) diskUsedPct = Number(pctStr);
+      }
+    } catch {
+      // Optional disk probe
+    }
+  }
+
+  res.json({
+    ok: true,
+    desktopLocalEnabled: isLocal,
+    platform: os.platform(),
+    cpuCount: os.cpus().length,
+    totalMemMb,
+    freeMemMb,
+    ramUsedPct,
+    diskUsedPct,
+    diskFreeGb,
+    batteryPct,
+    isCharging,
+  });
+});
+
+// Screen Vision Analyzer — inspects a desktop/browser screenshot and explains UI, errors & next actions
+router.post('/ai/vision-analyze-screen', async (req, res) => {
+  try {
+    const body = req.body as ClientChatRequest & {
+      imageBase64?: string;
+      imageMimeType?: string;
+      question?: string;
+      geminiApiKeys?: string[];
+    };
+    const rawImage = String(body.imageBase64 || '').replace(/^data:image\/[^;]+;base64,/, '').trim();
+    if (!rawImage) {
+      res.status(400).json({ ok: false, error: 'imageBase64 is required.' });
+      return;
+    }
+    const mimeType = body.imageMimeType === 'image/png' ? 'image/png' : 'image/jpeg';
+    const lang = body.language === 'en' ? 'en' : 'bn';
+    const question = String(body.question || '').trim();
+    const prompt =
+      lang === 'bn'
+        ? `এই স্ক্রিনশটটি ভালোভাবে দেখে বাংলায় সংক্ষিপ্ত ও স্পষ্টভাবে বলো:
+১. স্ক্রিনে এখন কোন অ্যাপ/পেজ ও কী দেখা যাচ্ছে?
+২. গুরুত্বপূর্ণ বাটন/মেনু বা কোনো error/সমস্যা থাকলে কোথায় আছে?
+৩. পরের সেরা কাজটি কী হওয়া উচিত?
+${question ? `ব্যবহারকারীর প্রশ্ন: ${question}` : ''}`
+        : `Analyze this screenshot clearly and concisely:
+1. What app/page and main content are currently visible?
+2. Any notable buttons, inputs, alerts, or errors and where they are?
+3. What is the best next action?
+${question ? `User question: ${question}` : ''}`;
+
+    const candidateKeys: string[] = [];
+    if (Array.isArray(body.geminiApiKeys)) {
+      for (const k of body.geminiApiKeys) {
+        if (typeof k === 'string' && k.trim().length > 10 && !candidateKeys.includes(k.trim())) {
+          candidateKeys.push(k.trim());
+        }
+      }
+    }
+    if (body.geminiApiKey && body.geminiApiKey.trim().length > 10 && !candidateKeys.includes(body.geminiApiKey.trim())) {
+      candidateKeys.unshift(body.geminiApiKey.trim());
+    }
+
+    let analysisText = '';
+    // Try server-side SDK first if env key exists
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const ai = getAiClient();
+        const interaction = await Promise.race([
+          ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            input: [
+              { type: 'image', mime_type: mimeType, data: rawImage },
+              { type: 'text', text: prompt },
+            ],
+            store: false,
+          }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Vision timeout')), 18000)),
+        ]);
+        analysisText = (interaction.output_text || '').trim();
+      } catch {
+        // Fallback to user keys
+      }
+    }
+
+    // Try user-supplied Gemini REST keys if needed
+    if (!analysisText) {
+      for (const key of candidateKeys) {
+        try {
+          const restRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [
+                  {
+                    parts: [
+                      { text: prompt },
+                      { inline_data: { mime_type: mimeType, data: rawImage } },
+                    ],
+                  },
+                ],
+              }),
+              signal: AbortSignal.timeout(18000),
+            }
+          );
+          if (restRes.ok) {
+            const restJson = (await restRes.json()) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            };
+            const text = restJson.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('\n').trim() || '';
+            if (text) {
+              analysisText = text;
+              break;
+            }
+          }
+        } catch {
+          // Try next key
+        }
+      }
+    }
+
+    if (!analysisText) {
+      res.status(502).json({
+        ok: false,
+        error:
+          lang === 'bn'
+            ? 'স্ক্রিন বিশ্লেষণের জন্য Settings-এ একটি সচল Gemini Vision API key যুক্ত করুন।'
+            : 'Add an active Gemini Vision API key in Settings to analyze screenshots.',
+      });
+      return;
+    }
+
+    res.json({ ok: true, analysis: analysisText });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Screen analysis failed.',
+    });
+  }
+});
+
+// Multi-step Goal Planner — decomposes a large goal into concrete steps with retry metadata
+router.post('/ai/plan-goal', async (req, res) => {
+  try {
+    const body = req.body as ClientChatRequest & {
+      goal?: string;
+      geminiApiKeys?: string[];
+    };
+    const goal = String(body.goal || '').trim();
+    if (!goal) {
+      res.status(400).json({ ok: false, error: 'Goal is required.' });
+      return;
+    }
+    const lang = body.language === 'en' ? 'en' : 'bn';
+    const plannerPrompt =
+      lang === 'bn'
+        ? `তুমি একজন JARVIS-মানের স্বয়ংক্রিয় টাস্ক প্ল্যানার। নিচের বড় কাজটিকে ৩ থেকে ৫টি স্পষ্ট, ক্রমানুসারী ও বাস্তবায়নযোগ্য ধাপে ভাগ করো। শুধু বৈধ JSON array রিটার্ন করো, কোনো অতিরিক্ত কথা নয়:
+[{"title":"ছোট শিরোনাম","prompt":"এই ধাপে AI ঠিক কী করবে তার নির্দিষ্ট নির্দেশ","maxRetries":2}]
+কাজ: ${goal}`
+        : `You are a JARVIS-grade autonomous task planner. Break the goal below into 3 to 5 clear, sequential, actionable steps. Return ONLY a valid JSON array with no extra text:
+[{"title":"Short title","prompt":"Exact instruction for this step","maxRetries":2}]
+Goal: ${goal}`;
+
+    const parseSteps = (raw: string): Array<{ title: string; prompt: string; maxRetries: number }> => {
+      const m = raw.match(/\[[\s\S]*\]/);
+      if (!m) return [];
+      try {
+        const arr = JSON.parse(m[0]) as Array<Record<string, unknown>>;
+        if (!Array.isArray(arr)) return [];
+        return arr
+          .map((item, idx) => ({
+            title: String(item.title || `Step ${idx + 1}`).trim().slice(0, 80),
+            prompt: String(item.prompt || item.title || '').trim().slice(0, 400),
+            maxRetries: Math.min(3, Math.max(1, Number(item.maxRetries) || 2)),
+          }))
+          .filter((s) => s.prompt.length > 0)
+          .slice(0, 6);
+      } catch {
+        return [];
+      }
+    };
+
+    let rawOutput = '';
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const ai = getAiClient();
+        const interaction = await Promise.race([
+          ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            input: plannerPrompt,
+            store: false,
+          }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Plan timeout')), 14000)),
+        ]);
+        rawOutput = (interaction.output_text || '').trim();
+      } catch {
+        // fallback below
+      }
+    }
+
+    if (!rawOutput && Array.isArray(body.geminiApiKeys)) {
+      for (const key of body.geminiApiKeys) {
+        if (typeof key !== 'string' || key.trim().length < 10) continue;
+        try {
+          const r = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key.trim())}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ contents: [{ parts: [{ text: plannerPrompt }] }] }),
+              signal: AbortSignal.timeout(14000),
+            }
+          );
+          if (r.ok) {
+            const j = (await r.json()) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            };
+            rawOutput = j.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            if (rawOutput) break;
+          }
+        } catch {
+          // try next
+        }
+      }
+    }
+
+    let steps = parseSteps(rawOutput);
+    if (steps.length === 0) {
+      steps =
+        lang === 'bn'
+          ? [
+              { title: 'তথ্য ও প্রয়োজনীয়তা বিশ্লেষণ', prompt: `এই লক্ষ্যটির মূল প্রয়োজনীয়তা ও ঝুঁকি সংক্ষেপে বের করো: ${goal}`, maxRetries: 2 },
+              { title: 'পরিকল্পনা ও উপকরণ তৈরি', prompt: `এই লক্ষ্য অর্জনের জন্য বাস্তব ধাপ, কোড বা ড্রাফট তৈরি করো: ${goal}`, maxRetries: 2 },
+              { title: 'চূড়ান্ত যাচাই ও সারসংক্ষেপ', prompt: `সম্পন্ন হওয়া কাজের ফলাফল যাচাই করো এবং পরবর্তী করণীয় বাংলায় সংক্ষেপে জানাও: ${goal}`, maxRetries: 2 },
+            ]
+          : [
+              { title: 'Analyze Goal & Requirements', prompt: `Analyze the exact requirements and constraints for: ${goal}`, maxRetries: 2 },
+              { title: 'Draft & Execute Core Output', prompt: `Produce the actionable plan, draft, or artifact for: ${goal}`, maxRetries: 2 },
+              { title: 'Verify & Summarize Results', prompt: `Review the outcome and summarize next recommended actions for: ${goal}`, maxRetries: 2 },
+            ];
+    }
+
+    res.json({ ok: true, goal, steps });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Planning failed.' });
+  }
+});
+
+// Real Smart Home Proxy (Home Assistant REST API or custom HTTP/HTTPS Webhook)
+router.post('/smarthome/call', async (req, res) => {
+  try {
+    const {
+      provider,
+      baseUrl,
+      token,
+      domain,
+      service,
+      entityId,
+      webhookUrl,
+      payload,
+    } = (req.body || {}) as {
+      provider?: 'homeassistant' | 'webhook';
+      baseUrl?: string;
+      token?: string;
+      domain?: string;
+      service?: string;
+      entityId?: string;
+      webhookUrl?: string;
+      payload?: Record<string, unknown>;
+    };
+
+    const isSafeHttpUrl = (u: string): boolean => {
+      try {
+        const parsed = new URL(u);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    };
+
+    if (provider === 'webhook') {
+      const target = String(webhookUrl || '').trim();
+      if (!target || !isSafeHttpUrl(target)) {
+        res.status(400).json({ ok: false, error: 'Valid http/https webhookUrl is required.' });
+        return;
+      }
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token && token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+      const r = await fetch(target, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload || { entityId, action: service || 'toggle' }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const text = await r.text().catch(() => '');
+      res.status(r.ok ? 200 : 502).json({
+        ok: r.ok,
+        status: r.status,
+        message: text.slice(0, 300) || (r.ok ? 'Webhook triggered.' : 'Webhook failed.'),
+      });
+      return;
+    }
+
+    const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+    const cleanDomain = String(domain || '').trim();
+    const cleanService = String(service || '').trim();
+    const cleanEntity = String(entityId || '').trim();
+    if (!cleanBase || !isSafeHttpUrl(cleanBase) || !cleanDomain || !cleanService || !cleanEntity) {
+      res.status(400).json({
+        ok: false,
+        error: 'baseUrl, domain, service, and entityId are required for Home Assistant.',
+      });
+      return;
+    }
+    if (!/^[a-z0-9_]+$/i.test(cleanDomain) || !/^[a-z0-9_]+$/i.test(cleanService)) {
+      res.status(400).json({ ok: false, error: 'Invalid Home Assistant domain or service name.' });
+      return;
+    }
+
+    const haHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token && token.trim()) haHeaders.Authorization = `Bearer ${token.trim()}`;
+    const haRes = await fetch(`${cleanBase}/api/services/${cleanDomain}/${cleanService}`, {
+      method: 'POST',
+      headers: haHeaders,
+      body: JSON.stringify({ entity_id: cleanEntity, ...(payload || {}) }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const haText = await haRes.text().catch(() => '');
+    res.status(haRes.ok ? 200 : 502).json({
+      ok: haRes.ok,
+      status: haRes.status,
+      message: haRes.ok
+        ? `Sent ${cleanDomain}.${cleanService} to ${cleanEntity}`
+        : haText.slice(0, 300) || `Home Assistant returned ${haRes.status}`,
+    });
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Smart home device unreachable.',
+    });
   }
 });
 

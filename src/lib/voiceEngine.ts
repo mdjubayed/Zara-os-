@@ -118,7 +118,9 @@ let activeBufferSource: AudioBufferSourceNode | null = null;
 let activeCleanupFn: (() => void) | null = null;
 let activeSpeechWatchdog: number | null = null;
 let activeSpeakTimer: number | null = null;
+let activeTtsFetchAbort: AbortController | null = null;
 let speechGenId = 0;
+let multiSeqGenId = 0;
 let serverTtsCooldownUntil = 0;
 let unlockBound = false;
 
@@ -620,6 +622,15 @@ export function pickBrowserVoiceForPersona(
 
 export function stopAllPersonaVoice(audioRef?: React.MutableRefObject<HTMLAudioElement | null>): void {
   speechGenId += 1;
+  multiSeqGenId += 1;
+  if (activeTtsFetchAbort) {
+    try {
+      activeTtsFetchAbort.abort();
+    } catch {
+      // ignore
+    }
+    activeTtsFetchAbort = null;
+  }
   if (activeSpeakTimer) {
     window.clearTimeout(activeSpeakTimer);
     activeSpeakTimer = null;
@@ -642,9 +653,23 @@ export function stopAllPersonaVoice(audioRef?: React.MutableRefObject<HTMLAudioE
     activeCleanupFn();
     activeCleanupFn = null;
   }
-  audioRef?.current?.pause();
+  if (audioRef?.current) {
+    try {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      audioRef.current.removeAttribute('src');
+      audioRef.current.load();
+    } catch {
+      // ignore
+    }
+  }
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
+    try {
+      window.speechSynthesis.pause();
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -700,6 +725,7 @@ export async function speakWithPersonaVoice(params: {
       let res: Response | null = null;
       try {
         const controller = new AbortController();
+        activeTtsFetchAbort = controller;
         const timeoutId = window.setTimeout(() => controller.abort(), 14000);
         res = await fetch('/api/ai/tts', {
           method: 'POST',
@@ -921,11 +947,13 @@ export async function speakMultiVoiceSequence(params: {
     params.onAllEnd?.();
     return;
   }
-  const startGen = speechGenId;
+  const myMultiGen = multiSeqGenId + 1;
+  multiSeqGenId = myMultiGen;
   for (let idx = 0; idx < valid.length; idx++) {
     const item = valid[idx];
-    if (idx > 0 && speechGenId !== startGen) {
+    if (multiSeqGenId !== myMultiGen) {
       // Interrupted by user or another voice call
+      params.onAllEnd?.();
       return;
     }
     await new Promise<void>((resolve) => {

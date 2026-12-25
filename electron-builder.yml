@@ -16,6 +16,7 @@ files:
   - electron/**/*
   - public/pwa-512x512.png
   - public/Zara-OS-Assistant.bat
+  - public/Zara-OS-Assistant.ps1
   - public/zara_pc_agent.py
   - package.json
   - "!**/node_modules/**"

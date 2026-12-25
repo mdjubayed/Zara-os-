@@ -12,4 +12,16 @@ contextBridge.exposeInMainWorld('zaraDesktop', {
     ipcRenderer.on('zara:over-display-changed', handler);
     return () => ipcRenderer.removeListener('zara:over-display-changed', handler);
   },
+  getVoiceHotkey: () => ipcRenderer.invoke('zara:get-hotkey'),
+  setVoiceHotkey: (accelerator) => ipcRenderer.invoke('zara:set-hotkey', String(accelerator || '')),
+  onGlobalHotkey: (callback) => {
+    const handler = (_event, accelerator) => callback(String(accelerator || ''));
+    ipcRenderer.on('zara:global-hotkey', handler);
+    return () => ipcRenderer.removeListener('zara:global-hotkey', handler);
+  },
+  onEmergencyStop: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('zara:emergency-stop', handler);
+    return () => ipcRenderer.removeListener('zara:emergency-stop', handler);
+  },
 });

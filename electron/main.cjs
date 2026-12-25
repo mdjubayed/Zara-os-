@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, screen, session, shell, dialog } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, screen, session, shell, dialog } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const http = require('http');
@@ -12,6 +12,8 @@ let serverProc = null;
 let mainWindow = null;
 let overlayWindow = null;
 let isQuitting = false;
+let currentVoiceHotkey = 'CommandOrControl+Shift+Space';
+const EMERGENCY_STOP_HOTKEY = 'CommandOrControl+Shift+X';
 
 function isLocalOrigin(origin) {
   return (
@@ -61,6 +63,7 @@ function startBackendServer() {
     PORT: String(PORT),
     NODE_ENV: 'production',
     DISABLE_HMR: 'true',
+    ZARA_DESKTOP_LOCAL: '1',
   };
 
   if (fs.existsSync(bundledServer)) {
@@ -195,6 +198,51 @@ function registerDesktopIpc() {
     const [x, y] = overlayWindow.getPosition();
     overlayWindow.setPosition(Math.round(x + dx), Math.round(y + dy), false);
   });
+
+  ipcMain.handle('zara:get-hotkey', () => currentVoiceHotkey);
+
+  ipcMain.handle('zara:set-hotkey', (_event, accelerator) => {
+    const clean = typeof accelerator === 'string' ? accelerator.trim() : '';
+    if (!clean) return { ok: false, error: 'Invalid shortcut' };
+    return registerVoiceHotkey(clean);
+  });
+}
+
+function registerVoiceHotkey(accelerator) {
+  try {
+    if (currentVoiceHotkey && globalShortcut.isRegistered(currentVoiceHotkey)) {
+      globalShortcut.unregister(currentVoiceHotkey);
+    }
+    const ok = globalShortcut.register(accelerator, () => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        createWindow();
+      } else {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('zara:global-hotkey', accelerator);
+      }
+    });
+    if (ok) {
+      currentVoiceHotkey = accelerator;
+      return { ok: true, accelerator };
+    }
+    return { ok: false, error: `Could not register shortcut: ${accelerator}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function registerEmergencyStopHotkey() {
+  try {
+    globalShortcut.register(EMERGENCY_STOP_HOTKEY, () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('zara:emergency-stop');
+      }
+    });
+  } catch {}
 }
 
 function createWindow() {
@@ -255,6 +303,8 @@ app.whenReady().then(async () => {
       await waitForServer();
     }
     createWindow();
+    registerVoiceHotkey(currentVoiceHotkey);
+    registerEmergencyStopHotkey();
   } catch (err) {
     console.error('[Zara Electron] Startup error:', err);
     dialog.showErrorBox('Zara OS Startup Error', err instanceof Error ? err.message : String(err));
@@ -279,6 +329,9 @@ function stopBackend() {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  try {
+    globalShortcut.unregisterAll();
+  } catch {}
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     overlayWindow.destroy();
     overlayWindow = null;

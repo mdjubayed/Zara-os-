@@ -15,6 +15,7 @@ import {
   Radio,
   Send,
   Sparkles,
+  Square,
   Trash2,
   Users,
   Volume2,
@@ -25,7 +26,7 @@ import {
 } from 'lucide-react';
 import { PERSONAS } from '../config/personas';
 import { t } from '../lib/i18n';
-import { speakWithPersonaVoice } from '../lib/voiceEngine';
+import { speakWithPersonaVoice, stopAllPersonaVoice } from '../lib/voiceEngine';
 import { detectAddressedPersona } from '../utils/personaRouter';
 import type {
   AgentTaskItem,
@@ -84,6 +85,7 @@ interface AssistantPanelProps {
   ) => void;
   onSendLiveVideoFrame: (base64: string) => void;
   globalSpeakingName?: string | null;
+  onStopSpeaking?: () => void;
   fullAutomationEnabled?: boolean;
 }
 
@@ -130,6 +132,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
   onToggleVoiceNote,
   onSendLiveVideoFrame,
   globalSpeakingName = null,
+  onStopSpeaking,
   fullAutomationEnabled = false,
 }) => {
   const [subTab, setSubTab] = useState<'chat' | 'activity' | 'active'>('chat');
@@ -274,7 +277,17 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
     return matched || personaId;
   };
 
+  const stopSpeakingNow = () => {
+    stopAllPersonaVoice(activeAudioElRef);
+    setSpeakingMsgId(null);
+    onStopSpeaking?.();
+  };
+
   const speakMessage = async (msgId: string, text: string, agentName?: string) => {
+    if (speakingMsgId === msgId) {
+      stopSpeakingNow();
+      return;
+    }
     const targetPid = resolveMsgPersona(agentName);
     const targetDef = PERSONAS[targetPid] ?? persona;
     const targetVoice =
@@ -444,10 +457,21 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
             >
               <EyeOff className="w-3.5 h-3.5" />
             </button>
+            {(speakingMsgId || globalSpeakingName) && (
+              <button
+                type="button"
+                onClick={stopSpeakingNow}
+                title={lang === 'bn' ? 'কথা বলা এখনই থামান' : 'Stop speaking immediately'}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold animate-pulse shrink-0"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span>{lang === 'bn' ? 'থামাও' : 'Stop'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
-                if (autoSpeak) activeAudioElRef.current?.pause();
+                if (autoSpeak) stopSpeakingNow();
                 setAutoSpeak((v) => !v);
               }}
               title="Auto Voice Reply"
@@ -752,11 +776,17 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
                       <span>{m.agentName || persona.name}</span>
                       <button
                         type="button"
-                        onClick={() => speakMessage(m.id, m.text, m.agentName)}
-                        className="inline-flex items-center gap-1 hover:text-sky-400"
+                        onClick={() => void speakMessage(m.id, m.text, m.agentName)}
+                        className={`inline-flex items-center gap-1 ${
+                          speakingMsgId === m.id ? 'text-rose-400 font-semibold' : 'hover:text-sky-400'
+                        }`}
                       >
-                        <Volume2 className="w-3 h-3" />
-                        {speakingMsgId === m.id ? 'Playing...' : 'Listen'}
+                        {speakingMsgId === m.id ? (
+                          <Square className="w-3 h-3 fill-current" />
+                        ) : (
+                          <Volume2 className="w-3 h-3" />
+                        )}
+                        {speakingMsgId === m.id ? (lang === 'bn' ? 'থামাও' : 'Stop') : 'Listen'}
                       </button>
                     </div>
                   )}

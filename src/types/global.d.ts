@@ -9,6 +9,10 @@ declare global {
     openMainWindow: () => void;
     moveOverDisplayBy: (dx: number, dy: number) => void;
     onOverDisplayChanged: (callback: (isOpen: boolean) => void) => () => void;
+    getVoiceHotkey?: () => Promise<string>;
+    setVoiceHotkey?: (accelerator: string) => Promise<{ ok: boolean; accelerator?: string; error?: string }>;
+    onGlobalHotkey?: (callback: (accelerator: string) => void) => () => void;
+    onEmergencyStop?: (callback: () => void) => () => void;
   }
 
   interface Window {

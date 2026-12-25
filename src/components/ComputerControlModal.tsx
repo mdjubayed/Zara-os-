@@ -692,10 +692,18 @@ export const ComputerControlModal: React.FC<ComputerControlModalProps> = ({
   };
 
   const downloadNativeWindowsAssistant = () => {
-    const a = document.createElement('a');
-    a.href = '/Zara-OS-Assistant.bat';
-    a.download = 'Zara-OS-Assistant.bat';
-    a.click();
+    const files = [
+      { href: '/Zara-OS-Assistant.ps1', name: 'Zara-OS-Assistant.ps1' },
+      { href: '/Zara-OS-Assistant.bat', name: 'Zara-OS-Assistant.bat' },
+    ];
+    files.forEach((f, idx) => {
+      window.setTimeout(() => {
+        const a = document.createElement('a');
+        a.href = f.href;
+        a.download = f.name;
+        a.click();
+      }, idx * 250);
+    });
   };
 
   const downloadPythonAgent = () => {
@@ -963,8 +971,8 @@ export const ComputerControlModal: React.FC<ComputerControlModalProps> = ({
 
                     <p className="text-xs text-slate-300 leading-relaxed">
                       {lang === 'bn'
-                        ? 'আলাদা কোনো সফটওয়্যার ইনস্টল করতে হবে না। নিচের ফাইলটি ডাউনলোড করে ডাবল-ক্লিক করলেই Windows-এর নিজস্ব .NET ইঞ্জিন দিয়ে Zara, Jarvis, Friday, Venom ও Ultron আপনার পুরো পিসি নিয়ন্ত্রণ করতে পারবে।'
-                        : 'No Python or Node.js required. Download & double-click Zara-OS-Assistant.bat to give Zara, Jarvis, Friday, Venom & Ultron direct Windows mouse, keyboard, app, file, volume & screen control.'}
+                        ? 'আলাদা কোনো সফটওয়্যার ইনস্টল করতে হবে না। নিচের বাটনে ক্লিক করলে Zara-OS-Assistant.ps1 ও Zara-OS-Assistant.bat ডাউনলোড হবে। দুটি একই ফোল্ডারে রেখে .bat ফাইলটি ডাবল-ক্লিক করুন।'
+                        : 'No Python or Node.js required. Downloads Zara-OS-Assistant.ps1 and Zara-OS-Assistant.bat — keep both in the same folder and double-click the .bat launcher.'}
                     </p>
 
                     <div className="flex flex-wrap gap-2">
@@ -974,7 +982,7 @@ export const ComputerControlModal: React.FC<ComputerControlModalProps> = ({
                         className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-lg shadow-emerald-600/20"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        <span>Download Zara-OS-Assistant.bat</span>
+                        <span>Download Windows Host (.ps1 + .bat)</span>
                       </button>
 
                       {isInstallable && !isInstalled && (

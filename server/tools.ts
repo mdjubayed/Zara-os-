@@ -333,7 +333,7 @@ export function buildMayaTools(options: {
     type: 'function',
     name: 'pc_bridge_action',
     description:
-      'Execute a real system control action on the user PC via the local Zara Python PC Agent (http://127.0.0.1:3847). Supports apps, shell commands, Python eval, GUI mouse/keyboard automation, screenshots, files, clipboard, volume, URL opening, and process management.',
+      'Execute a real system control action directly on the user PC via Zara OS Desktop built-in engine (no extra software needed in the Windows .exe) or the optional Python PC Agent (http://127.0.0.1:3847). Supports creating/reading/writing/deleting files & folders, launching apps, shell commands, Python eval, GUI mouse/keyboard automation, screenshots, clipboard, volume, URL opening, and process management.',
     parameters: {
       type: 'object',
       properties: {
@@ -345,6 +345,13 @@ export function buildMayaTools(options: {
             'explorer',
             'code',
             'chrome',
+            'edge',
+            'taskmgr',
+            'terminal',
+            'powershell',
+            'open_folder',
+            'cmd_window',
+            'powershell_window',
             'cmd',
             'tasklist',
             'kill_pid',
@@ -362,8 +369,10 @@ export function buildMayaTools(options: {
             'clipboard_get',
             'clipboard_set',
             'list_dir',
+            'mkdir',
             'read_file',
             'write_file',
+            'delete_file',
             'volume_up',
             'volume_down',
             'volume_mute',
@@ -372,7 +381,7 @@ export function buildMayaTools(options: {
             'show_overlay',
             'hide_overlay',
           ],
-          description: 'Action type to execute on the local Python PC agent.',
+          description: 'Action type to execute on the user PC.',
         },
         cmd: {
           type: 'string',
